@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .texscan import Pattern, PatternError, make_pattern
+from .texscan import MATH_FONTS, TEXT_CMDS, Pattern, PatternError, make_pattern
 
 FIELDS = {"=": "formula", "def": "formula", "formula": "formula", "data": "data", "src": "data",
           "source": "data", "note": "note", "notes": "note", "is": "meaning", "meaning": "meaning",
@@ -54,14 +54,48 @@ class Symbol:
 
 
 _WORDS = re.compile(r"(?<![\\A-Za-z])[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}")
+_UNESCAPED_DOLLAR = re.compile(r"(?<!\\)(?:\\\\)*\$")
+_TEXT_OR_FONT_CMD = re.compile(
+    r"\\(?:" + "|".join(sorted({k.rstrip("*") for k in (*TEXT_CMDS, *MATH_FONTS)}, key=len, reverse=True))
+    + r")\*?\s*\{"
+)
 
 
-def looks_like_prose(s: str) -> bool:
+def _escaped(s: str, pos: int) -> bool:
+    """True if the character at pos follows an odd number of backslashes."""
+    n = 0
+    while pos - n > 0 and s[pos - n - 1] == "\\":
+        n += 1
+    return n % 2 == 1
+
+
+def _strip_text_cmds(s: str) -> str:
+    """Remove \\text{...}, \\textrm{...}, \\mathrm{...}, etc. (with balanced braces)."""
+    out, pos = [], 0
+    for m in _TEXT_OR_FONT_CMD.finditer(s):
+        if m.start() < pos:
+            continue
+        out.append(s[pos:m.start()])
+        try:
+            _, pos = _braced(s, m.end() - 1)
+        except ValueError:
+            pos = m.end()
+        out.append(" ")
+    out.append(s[pos:])
+    return "".join(out)
+
+
+def looks_like_prose(s: str, known=()) -> bool:
     """'= the same as $V$ over ...' is words; '= \\max(\\min(z, q), 0)' is LaTeX."""
-    if "$" in s:
+    if _UNESCAPED_DOLLAR.search(s):
         return True
-    stripped = re.sub(r"\\(?:text|mathrm|textit|textbf|operatorname|mbox)\s*\{[^{}]*\}", " ", s)
-    return any(sum(len(w) >= 3 for w in m.group().split()) >= 2 for m in _WORDS.finditer(stripped))
+    stripped = _strip_text_cmds(s)
+    known = set(known)
+    for m in _WORDS.finditer(stripped):
+        words = [w for w in m.group().split() if w not in known]
+        if len(words) >= 3 and sum(len(w) >= 3 for w in words) >= 2:
+            return True
+    return False
 
 
 def make_id(tex: str) -> str:
@@ -178,6 +212,8 @@ def parse_notation(text: str, line0: int = 1, arity: dict | None = None):
             continue
         if attr == "meaning" and cur.meaning:
             cur.meaning = (cur.meaning + " " + value).strip()
+        elif key == "=" and last_field == "formula" and cur.formula:
+            cur.formula = (cur.formula + "\n= " + value).strip()
         elif getattr(cur, attr):
             err(n, "'%s' given twice for %s" % (key, cur.tex))
         else:
@@ -234,55 +270,79 @@ def finalize(symbols, arity: dict | None = None):
 
 def _braced(s: str, i: int):
     """s[i] == '{': return (content, index after the closing brace)."""
+    if i >= len(s) or s[i] != "{":
+        raise ValueError("expected '{'")
     depth = 0
     for k in range(i, len(s)):
         ch = s[k]
-        if ch == "\\":
-            continue
-        if ch == "{" and (k == 0 or s[k - 1] != "\\"):
+        if ch == "{" and not _escaped(s, k):
             depth += 1
-        elif ch == "}" and s[k - 1] != "\\":
+        elif ch == "}" and not _escaped(s, k):
             depth -= 1
             if depth == 0:
                 return s[i + 1:k], k + 1
     raise ValueError("unbalanced braces")
 
 
+def _bracketed(s: str, i: int):
+    """s[i] == '[': return (content, index after the closing bracket)."""
+    if i >= len(s) or s[i] != "[":
+        raise ValueError("expected '['")
+    depth = 0
+    for k in range(i + 1, len(s)):
+        ch = s[k]
+        if ch == "{" and not _escaped(s, k):
+            depth += 1
+        elif ch == "}" and not _escaped(s, k):
+            depth = max(0, depth - 1)
+        elif ch == "]" and depth == 0 and not _escaped(s, k):
+            return s[i + 1:k], k + 1
+    raise ValueError("unbalanced brackets")
+
+
 _NEWCMD = re.compile(r"\\(?:re)?newcommand\*?\s*(?:\{\s*\\([A-Za-z]+)\s*\}|\\([A-Za-z]+))\s*(?:\[(\d)\])?\s*")
 _DEF = re.compile(r"\\def\s*\\([A-Za-z]+)\s*((?:#\d)*)\s*")
 _DMO = re.compile(r"\\DeclareMathOperator(\*?)\s*\{\s*\\([A-Za-z]+)\s*\}\s*")
+_TEX_COMMENT = re.compile(r"(?<!\\)((?:\\\\)*)%[^\n]*")
 
 
 def parse_macros(text: str, line0: int = 1):
     """\\newcommand, \\def and \\DeclareMathOperator lines -> ({'\\\\Var': body}, {name: nargs}, diags)."""
+    clean = _TEX_COMMENT.sub(r"\1", text)
     macros, arity, diags = {}, {}, []
     pos = 0
     while True:
         m = None
         for rx in (_NEWCMD, _DEF, _DMO):
-            mm = rx.search(text, pos)
+            mm = rx.search(clean, pos)
             if mm and (m is None or mm.start() < m.start()):
                 m = mm
         if m is None:
             break
-        line = line0 + text.count("\n", 0, m.start())
+        line = line0 + clean.count("\n", 0, m.start())
         try:
             if m.re is _NEWCMD:
                 name, nargs = m.group(1) or m.group(2), int(m.group(3) or 0)
-                body, pos = _braced(text, m.end())
+                body_pos = m.end()
+                if m.group(3) is not None and body_pos < len(clean) and clean[body_pos] == "[":
+                    _, body_pos = _bracketed(clean, body_pos)
+                    while body_pos < len(clean) and clean[body_pos].isspace():
+                        body_pos += 1
+                    diags.append(Diag("warning", line, "macro '\\%s': optional default argument is not "
+                                      "supported by KaTeX" % name))
+                body, pos = _braced(clean, body_pos)
             elif m.re is _DEF:
                 name, nargs = m.group(1), len(m.group(2)) // 2
-                body, pos = _braced(text, m.end())
+                body, pos = _braced(clean, m.end())
             else:
                 name, nargs = m.group(2), 0
-                op, pos = _braced(text, m.end())
+                op, pos = _braced(clean, m.end())
                 body = "\\operatorname%s{%s}" % (m.group(1), op)
         except (ValueError, IndexError):
             diags.append(Diag("error", line, "macro definition with unbalanced braces"))
             break
         macros["\\" + name] = body
         arity[name] = nargs
-    leftover = re.sub(r"\s+", "", _NEWCMD.sub("", text))
-    if not macros and leftover:
+    if not macros and not diags and clean.strip():
         diags.append(Diag("warning", line0, "macros block has no \\newcommand, \\def or \\DeclareMathOperator"))
     return macros, arity, diags

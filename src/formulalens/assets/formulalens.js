@@ -374,16 +374,21 @@
   // a symbol that is not an input here (one in a note, say): show its definition in place
   function toggleExtra(from, sym) {
     var host = from.closest(".fl-node"), body = host.querySelector(":scope > .fl-body");
-    if (!body) { body = h("div", "fl-body"); host.appendChild(body); host.classList.add("fl-open"); }
+    if (!body) { body = h("div", "fl-body"); host.appendChild(body); host.classList.add("fl-open"); setCaret(host); }
     var box = body.querySelector(":scope > .fl-extras");
     var ex = box && box.querySelector(':scope > .fl-node[data-node="' + sym + '"]');
     if (ex) {
       box.removeChild(ex);
       if (!box.children.length) body.removeChild(box);
+      if (!body.children.length) {
+        host.removeChild(body);
+        if (!host.classList.contains("fl-root")) host.classList.remove("fl-open");
+        setCaret(host);
+      }
     } else {
       if (!box) { box = h("div", "fl-kids fl-extras"); body.insertBefore(box, body.querySelector(":scope > .fl-kids")); }
       var el = nodeEl(tree(sym), false);
-      el.classList.add("fl-open");
+      if (el.querySelector(":scope > .fl-body")) el.classList.add("fl-open");
       setCaret(el);
       box.appendChild(el);
       render(el);
@@ -409,7 +414,8 @@
   function setCaret(node) {
     var caret = node.querySelector(":scope > .fl-row > .fl-caret");
     if (caret && !node.classList.contains("fl-root") && !node.classList.contains("fl-ref"))
-      caret.textContent = node.classList.contains("fl-open") ? "▾" : "▸";
+      caret.textContent = node.querySelector(":scope > .fl-body")
+        ? (node.classList.contains("fl-open") ? "▾" : "▸") : "·";
   }
 
   function toggleNode(node) {
@@ -546,8 +552,8 @@
     var r = img.getBoundingClientRect();
     if (getComputedStyle(aside).position !== "sticky" || r.width < 40 || r.height < 20) { hideLens(); return; }
     var a = aside.getBoundingClientRect(), v = viewBox(), z = zoomOf(img, r), tag = 20;
-    var lw = Math.min(a.width, r.width * z);
-    var lh = Math.min(v.bottom - v.top - 16 - tag, Math.max(r.height, 0.75 * a.width), r.height * z);
+    var lw = Math.min(a.width, r.width * z, Math.max(80, v.right - v.left - 12));
+    var lh = Math.min(Math.max(40, v.bottom - v.top - 16 - tag), Math.max(r.height, 0.75 * a.width), r.height * z);
     var fw = lw / z, fh = lh / z;                                 // the part of the figure shown
     var fx = Math.max(r.left, Math.min(x - fw / 2, r.right - fw));
     var fy = Math.max(r.top, Math.min(y - fh / 2, r.bottom - fh));
@@ -560,7 +566,8 @@
     // level with the figure, which keeps it still while the pointer moves; the line under the
     // view says how to change it
     lh += tag;
-    box(lens, a.left, Math.max(v.top + 8, Math.min(r.top + (r.height - lh) / 2, v.bottom - 8 - lh)), lw, lh);
+    var left = Math.max(v.left + 6, Math.min(a.left, v.right - lw - 6));
+    box(lens, left, Math.max(v.top + 8, Math.min(r.top + (r.height - lh) / 2, v.bottom - 8 - lh)), lw, lh);
     box(frame, fx, fy, fw, fh);
     lensPic.style.width = r.width * z + "px";
     lensPic.style.height = r.height * z + "px";
@@ -625,6 +632,11 @@
     full.flImg = img;
     full.addEventListener("wheel", function (e) { if (!e.ctrlKey) e.preventDefault(); }, {passive: false});
     document.body.appendChild(full);
+    fitFull();
+  }
+
+  function fitFull() {
+    if (!full) return;
     layFull(viewBox());
     // in a frame taller than the window, fit the figure to the part of the frame on screen
     if (window.IntersectionObserver) {
@@ -648,6 +660,7 @@
       ch = cap.offsetHeight + 12;
     }
     var nw = img.naturalWidth || img.offsetWidth, nh = img.naturalHeight || img.offsetHeight;
+    if (!nw || !nh) return;
     var s = Math.max(0.05, Math.min((bw - 2 * pad) / nw, (bh - 2 * pad - ch) / nh, 2));
     var w = nw * s, ht = nh * s, top = b.top + Math.max(pad, (bh - ht - ch) / 2);
     box(pic, b.left + (bw - w) / 2, top, w, ht);
@@ -664,11 +677,16 @@
   }
 
   document.addEventListener("click", function (e) {
-    if (full) { if (full.contains(e.target)) closeFull(); return; }
+    if (full) {
+      if (e.target.closest && e.target.closest(".fl-full-cap a")) return;
+      if (full.contains(e.target)) closeFull();
+      return;
+    }
     var img = figureAt(e.target);
     if (img) openFull(img);
   });
-  window.addEventListener("resize", function () { hideLens(); if (full) layFull(viewBox()); });
+  window.addEventListener("resize", function () { hideLens(); fitFull(); });
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", function () { hideLens(); fitFull(); });
 
   if (doc.querySelector("img.fl-fig")) {
     var hint = aside.querySelector(".fl-hint");
@@ -731,7 +749,10 @@
     });
     if (forText) {
       each(frag.querySelectorAll("li"), function (li) {
-        li.insertBefore(document.createTextNode(li.getAttribute("data-fl-mark") || "- "), li.firstChild);
+        var first = li.firstChild;
+        while (first && first.nodeType === 3 && !first.textContent.trim()) first = first.nextSibling;
+        var target = first && first.tagName === "P" ? first : li;
+        target.insertBefore(document.createTextNode(li.getAttribute("data-fl-mark") || "- "), target.firstChild);
       });
       each(frag.querySelectorAll(".fl-badge"), function (b) { b.textContent = "[" + b.textContent.toLowerCase() + "] "; });
       each(frag.querySelectorAll("img"), function (img) {

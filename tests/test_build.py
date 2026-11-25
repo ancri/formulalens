@@ -329,3 +329,133 @@ def test_primed_symbols_build_and_link_distinctly():
     ke = katex_errors(res, res.macros)
     if ke is not None:
         assert not ke, ke
+
+
+def test_multiple_notation_blocks_render_only_their_own_symbols():
+    text = (
+        "## 1. First\n$x$\n\n```notation\nx: first\n```\n\n"
+        "## 2. Second\n$y$\n\n```notation\ny: second\n```\n"
+    )
+    res = build(text)
+    assert res.html.count('<table class="fl-glossary">') == 2
+    assert res.html.count('id="fl-sym-x"') == 1
+    assert res.html.count('id="fl-sym-y"') == 1
+
+
+def test_sum_upper_limit_parameter_is_not_warned_as_index_only():
+    text = (
+        "The total is $S = \\sum_{j=1}^{K} x_j$.\n\n"
+        "```notation\n"
+        "index j: item\n"
+        "K: number of items\n"
+        "    = 10\n"
+        "x[j]: value\n"
+        "    data: raw\n"
+        "S: total\n"
+        "    = \\sum_{j=1}^{K} x_j\n"
+        "```\n"
+    )
+    res = build(text)
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    assert payload(res)["symbols"]["S"]["deps"] == ["K", "x"]
+
+
+def test_recursive_formula_with_range_keeps_its_own_lhs():
+    text = (
+        "$P_t = P_{t-1}(1 + R_t)$.\n\n"
+        "```notation\n"
+        "index t: day\n"
+        "R[t]: return\n"
+        "    data: prices\n"
+        "P[t]: price process\n"
+        "    = P_{t-1} (1 + R_t), \\quad t = 1, \\dots, T\n"
+        "T: horizon\n"
+        "    = 10\n"
+        "```\n"
+    )
+    syms = payload(build(text))["symbols"]
+    assert syms["P"]["defSrc"].startswith("P_{t} = P_{t-1}")
+
+
+def test_footnote_math_is_attributed_to_its_referencing_section():
+    al = Path(__file__).resolve().parent.parent / "examples" / "avellaneda_lee.md"
+    res = Builder(al.read_text(encoding="utf-8"), al).build()
+    uses = [u[0] for u in payload(res)["symbols"]["N"]["uses"]]
+    assert "Symbols" not in uses and "§2" in uses
+
+
+def test_macros_escaped_backslash_optional_default_and_comments():
+    m, a, d = parse_macros(
+        "% \\newcommand{\\ignored}{z}\n"
+        "\\newcommand{\\nl}{\\\\}\n"
+        "\\newcommand{\\foo}[2][default]{#1 + #2}\n"
+        "\\newcommand{\\ok}{y}\n"
+    )
+    assert "\\ignored" not in m
+    assert m["\\nl"] == "\\\\" and m["\\foo"] == "#1 + #2" and m["\\ok"] == "y"
+    assert a == {"nl": 0, "foo": 2, "ok": 0}
+    assert any(x.level == "warning" and "optional default" in x.msg for x in d)
+    assert not any(x.level == "error" for x in d)
+
+
+def test_prose_detection_handles_escaped_dollar_text_cmds_and_known_runs():
+    assert not looks_like_prose(r"\text{cost in \$} \cdot Q")
+    assert not looks_like_prose(r"\textrm{net return of stock } i")
+    assert not looks_like_prose(r"\textnormal{excess return over } r_f")
+    assert not looks_like_prose("gdp cpi pce", known={"gdp", "cpi", "pce"})
+    assert looks_like_prose("the same as $V$ over the last year")
+
+
+def test_dollar_currency_links_code_spans_and_block_math_edges():
+    text = (
+        "Above $1 billion ($N$ stocks). A $5 fee ($c$ bps). Ratio $5/$k$.\n\n"
+        "See [the $5 fee](https://example.com) ($k$) and `$` in code.\n\n"
+        "$$x$$ and $$y$$\n\n"
+        "The score is\n$$\nx = y + 1\n$$ (1)\n\n"
+        "```notation\nN: n\nc: c\nk: k\nx: x\ny: y\n```\n"
+    )
+    res = build(text)
+    body = res.html.split('<main class="fl-doc">', 1)[1].split('<table class="fl-glossary">', 1)[0]
+    assert "Above $1 billion (<span class=\"fl-math\"" in body
+    assert '<a href="https://example.com">the $5 fee</a>' in body
+    assert "<code>$</code>" in body
+    assert "\\tag{1}" in body and ") (1)" not in body
+    ke = katex_errors(res, res.macros)
+    if ke is not None:
+        assert not ke, ke
+
+
+def test_image_unquoting_schemes_style_escaping_and_caption_dashes_lint(tmp_path):
+    (tmp_path / "my plot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    text = (
+        "![Trend -- $x$ and y_t](my%20plot.png){width='100px\" onerror=\"alert(1)'}\n\n"
+        "![ext](HTTPS://example.com/a.png)\n\n"
+        "![proto](//cdn.example.com/b.png)\n\n"
+        "```notation\nx: x\n```\n"
+    )
+    res = Builder(text, tmp_path / "doc.md").build()
+    msgs = [d.msg for d in res.diags if d.level == "warning"]
+    assert not any("image not found" in m for m in msgs), msgs
+    assert any("'y_t' looks like math outside" in m for m in msgs), msgs
+    assert "data:image/png;base64," in res.html
+    assert 'style="width:100px&quot; onerror=&quot;alert(1)"' in res.html
+    assert "Trend – " in res.html
+
+
+def test_heading_with_math_keeps_symbol_in_slug_and_label_and_chained_eq():
+    text = (
+        "## The $s$-score\n\n$s = a = b$.\n\n"
+        "```notation\n"
+        "a: first\n    data: raw\n"
+        "b: second\n    data: raw\n"
+        "s: score\n"
+        "    = a\n"
+        "    = b\n"
+        "```\n"
+    )
+    res = build(text)
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    assert '<h2 id="the-s-score">' in res.html
+    syms = payload(res)["symbols"]
+    assert syms["s"]["where"]["label"] == "The s-score"
+    assert syms["s"]["deps"] == ["a", "b"]

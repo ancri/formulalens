@@ -18,6 +18,7 @@ def ids(m, tex):
     r"\begin{array}{cc} a & b \end{array}", r"x'' + y'", r"{}_{i}x", r"\mathrm{Var}(a)",
     r"\begin{aligned} a &= b \\[4pt] c &= d \end{aligned}", r"\smash[t]{x}", r"\hspace*{1em} x",
     r"\rule[1pt]{1em}{2pt}", r"x = y \tag*{eq}", r"\operatorname*{arg\,max}_{x} f(x)",
+    r"\sum\limits_{k=1}^{n} x_k",
 ])
 def test_parse_round_trips(tex):
     assert "".join(src(n) for n in parse(tex)) == tex
@@ -185,3 +186,19 @@ def test_primed_symbols_are_distinct_and_match_both_spellings():
     # when only x is declared, x' still falls back to x (as with n' in sums)
     m_bare = matcher(("x", "x"))
     assert m_bare.scan("x'").ids == ["x"]
+
+
+def test_fixed_subscript_specificity_is_order_independent():
+    for order in ([("Ta", "T_a"), ("Tab", "T_{a,b}")], [("Tab", "T_{a,b}"), ("Ta", "T_a")]):
+        m = matcher(*order)
+        assert m.scan("T_{a,b} + T_a").ids == ["Tab", "Ta"]
+
+
+def test_sum_limits_bind_dummy_variables_only_and_handle_limits_cmd():
+    m = matcher(("x", "x"), ("K", "K"), ("a", "a"), ("b", "b"), ("S", "S"), ("u", "u"))
+    r = m.scan(r"\sum\limits_{k=1}^{K} x_k + \sum_{\substack{k=1 \\ j \le K}} x_{k,j} + \max_{u \in S} u + \int_a^b x")
+    assert all(in_index for ident, in_index in r.unknown if ident in ("k", "j"))
+    # dummy u in subscript is bound, u in body is free; K, S, a, b are free limits/domains
+    assert [(o.sym_id, o.bound) for o in r.occurrences if o.sym_id == "u"] == [("u", True), ("u", False)]
+    assert [(o.sym_id, o.bound) for o in r.occurrences if o.sym_id in ("K", "S", "a", "b")] == [
+        ("K", False), ("K", False), ("S", False), ("a", False), ("b", False)]

@@ -419,3 +419,62 @@ def test_clicking_a_figure_shows_it_whole_until_esc_which_keeps_the_cards(figpag
     pg.locator(".fl-doc img.fl-fig").click()
     pg.mouse.click(5, 5)                                            # a click anywhere closes it too
     assert pg.locator(".fl-full").count() == 0
+
+
+def test_extra_leaf_caret_loose_list_copy_and_fullscreen_caption_link(page, tmp_path):
+    doc = r"""## 1. Demo
+
+- First loose item about $a$ and $b$.
+
+  Second paragraph of first item.
+
+- Second loose item about $b$.
+
+![Figure with [link](https://example.com) and $a$](fig.svg){width=90%}
+
+```notation
+a: mentions $b$
+b: plain leaf parameter
+```
+"""
+    (tmp_path / "fig.svg").write_text(FIG_SVG)
+    (tmp_path / "demo.md").write_text(doc)
+    res, out = build_file(tmp_path / "demo.md")
+    assert not res.errors and not [d for d in res.diags if d.level == "warning"], res.diags
+    pg = page.context.browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.goto(out.as_uri())
+    pg.wait_for_timeout(200)
+    try:
+        # Opening a leaf symbol as an extra keeps its caret '·', and closing removes empty .fl-body
+        pg.evaluate("formulalens.pin('a')")
+        card = pg.locator('#fl-aside .fl-card[data-card="a"]')
+        card.locator('.fl-root > .fl-row [data-fl="b"]').click()
+        extra = card.locator('.fl-extras > .fl-node[data-node="b"]')
+        assert extra.count() == 1
+        assert extra.locator(":scope > .fl-row > .fl-caret").inner_text() == "·"
+        card.locator('.fl-root > .fl-row [data-fl="b"]').click()
+        assert card.locator(".fl-root > .fl-body").count() == 0
+        pg.keyboard.press("Escape")
+
+        # Loose list copy keeps marker inline with the paragraph text, not on a line by itself
+        c = copied(pg, "First loose item", "Second loose item")
+        assert "- First loose item about $a$ and $b$." in c["plain"]
+        assert "- Second loose item" in c["plain"]
+
+        # Clicking a link inside a fullscreen caption does not swallow the link by closing fullscreen
+        pg.locator(".fl-doc img.fl-fig").click()
+        assert pg.locator(".fl-full").count() == 1
+        prevented = pg.evaluate("""() => {
+          const a = document.querySelector('.fl-full-cap a');
+          a.addEventListener('click', e => e.preventDefault(), {once: true});
+          a.click();
+          return document.querySelectorAll('.fl-full').length;
+        }""")
+        assert prevented == 1
+        pg.keyboard.press("Escape")
+        assert pg.locator(".fl-full").count() == 0
+        assert errors == []
+    finally:
+        pg.close()

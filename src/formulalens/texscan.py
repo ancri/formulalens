@@ -82,6 +82,10 @@ var std sd mean median clip abs""".split())
 BIG_OPS = frozenset("""sum prod coprod int iint iiint oint bigcup bigcap bigoplus bigotimes bigodot
 biguplus bigsqcup bigvee bigwedge max min sup inf lim liminf limsup argmax argmin operatorname*
 mathop""".split())
+INTEGRAL_OPS = frozenset({"int", "iint", "iiint", "oint"})
+_BOUND_SEPS = frozenset({"=", "\\in", "\\to", "\\rightarrow", "\\subset", "\\subseteq",
+                         "<", ">", "\\le", "\\leq", "\\ge", "\\geq", "\\ne", "\\neq"})
+_BOUND_RESETS = frozenset({",", "\\\\"})
 ENGLISH_WORDS = frozenset("""if and or for with where otherwise else then the of on all only when
 is are not""".split())
 
@@ -161,7 +165,7 @@ def src_base(node) -> str:
 def src_scripts(scripts) -> str:
     out = []
     for marker, ws, node in scripts:
-        if marker in ("ws", "'"):
+        if marker in ("ws", "'", "lim"):
             out.append(ws)
         else:
             out.append(marker + ws + src(node))
@@ -210,12 +214,17 @@ class _Parser:
             j = self.i
             while self._at(j)[0] == "ws":
                 j += 1
-            kind = self._at(j)[0]
+            kind, text = self._at(j)
+            if kind == "cs" and text in ("\\limits", "\\nolimits") and isinstance(node, Cmd):
+                for k in range(self.i, j):
+                    node.scripts.append(("ws", self.toks[k][1], None))
+                node.scripts.append(("lim", text, None))
+                self.i = j + 1
+                continue
             if kind not in ("sub", "sup", "prime"):
                 return
             for k in range(self.i, j):
                 node.scripts.append(("ws", self.toks[k][1], None))
-            text = self.toks[j][1]
             self.i = j + 1
             if kind == "prime":
                 node.scripts.append(("'", text, None))
@@ -484,8 +493,13 @@ class Pattern:
         return bool(_RUN.match(self.base))
 
     @property
-    def specificity(self) -> int:
-        return (self.sub is not None) + (self.sup is not None) + bool(self.primes)
+    def specificity(self) -> tuple:
+        return (
+            (self.sub is not None) + (self.sup is not None) + bool(self.primes),
+            len(self.sub or ()),
+            len(self.sup or ()),
+            self.primes,
+        )
 
     def key(self):
         return (self.base, self.sub, self.sup, self.primes)
@@ -787,10 +801,10 @@ class Matcher:
             out.append(body + tail if pat is None else wrap(pat.sym_id, body + tail))
         return "".join(out)
 
-    def _scripts(self, scripts, st, pat, index, letter_base):
+    def _scripts(self, scripts, st, pat, index, letter_base, big_op=False, integral=False):
         out = []
         for marker, ws, node in scripts:
-            if marker in ("ws", "'"):
+            if marker in ("ws", "'", "lim"):
                 out.append(ws)
                 continue
             fixed = pat is not None and ((marker == "_" and pat.sub is not None)
@@ -798,9 +812,80 @@ class Matcher:
             if fixed:
                 out.append(marker + ws + src(node))
                 continue
+            if big_op and marker == "_":
+                out.append(marker + ws + self._bound_arg(node, st, index, integral))
+                continue
             sub_index = index or (marker == "_" and letter_base)
             out.append(marker + ws + self._arg(node, st, sub_index))
         return "".join(out)
+
+    @staticmethod
+    def _has_bound_sep(items) -> bool:
+        for it in items:
+            if isinstance(it, Leaf) and it.text in ("=",):
+                return True
+            if isinstance(it, Cmd) and it.name == "\\in":
+                return True
+        return False
+
+    def _bound_seq(self, items, st, index):
+        """Scan a big-operator subscript: bind variables before '=' / '\\in' / '\\to', leave limit
+        expressions after them free (so 'K' in \\sum_{k=1}^{K} and 'N' in \\sum_{t=N-5}^{N-1} are
+        free inputs while 'k' and 't' are bound)."""
+        out, i, n = [], 0, len(items)
+        in_bound = True
+        while i < n:
+            it = items[i]
+            if isinstance(it, Cmd) and it.word == "substack":
+                parts = [it.name]
+                for role, ws, arg in it.parts:
+                    if role == "m" and isinstance(arg, Group):
+                        parts.append(ws + arg.open + self._bound_seq(arg.items, st, index) + arg.close)
+                    else:
+                        parts.append(ws + self._arg(arg, st, index) if role == "m" else ws + src(arg))
+                out.append("".join(parts) + self._scripts(it.scripts, st, None, index, False))
+                i += 1
+                continue
+            tok = it.text if isinstance(it, Leaf) else (it.name if isinstance(it, Cmd) else None)
+            if tok in _BOUND_RESETS:
+                in_bound = True
+                out.append(self._item(it, st, index, False))
+                i += 1
+                continue
+            if tok in _BOUND_SEPS:
+                in_bound = False
+                out.append(self._item(it, st, index, False))
+                i += 1
+                continue
+            st.bound += in_bound
+            try:
+                if isinstance(it, Leaf) and it.kind == "letter":
+                    j = i + 1
+                    while (j < n and not items[j - 1].scripts and isinstance(items[j], Leaf)
+                           and items[j].kind in ("letter", "digit")):
+                        j += 1
+                    out.append(self._run(items[i:j], st, index, False))
+                    i = j
+                else:
+                    out.append(self._item(it, st, index, False))
+                    i += 1
+            finally:
+                st.bound -= in_bound
+        return "".join(out)
+
+    def _bound_arg(self, node, st, index, integral):
+        if isinstance(node, Group):
+            if integral and not self._has_bound_sep(node.items):
+                return self._item(node, st, index, False)
+            return (node.open + self._bound_seq(node.items, st, index) + node.close
+                    + self._scripts(node.scripts, st, None, index, False))
+        if integral:
+            return self._arg(node, st, index)
+        st.bound += 1
+        try:
+            return self._arg(node, st, index)
+        finally:
+            st.bound -= 1
 
     def _arg(self, node, st, index):
         """Emit an argument; a bare token that gets wrapped needs braces to stay one argument."""
@@ -826,16 +911,13 @@ class Matcher:
             return (it.open + self._seq(it.items, st, index) + it.close
                     + self._scripts(it.scripts, st, None, index, False))
         word = it.word
+        big = word in BIG_OPS or it.name.lstrip("\\") in BIG_OPS
+        integral = word in INTEGRAL_OPS
         if _letterlike(it):
-            big = word in BIG_OPS or it.name.lstrip("\\") in BIG_OPS
             pat = self._match(canon_base(it), it.scripts)
             if pat:
                 self._record(st, pat, index, top)
-                st.bound += big
-                try:
-                    tail = self._scripts(it.scripts, st, pat, index, not big)
-                finally:
-                    st.bound -= big
+                tail = self._scripts(it.scripts, st, pat, index, not big, big_op=big, integral=integral)
                 return wrap(pat.sym_id, src_base(it) + tail)
             if word in GREEK:
                 st.unknown.append((it.name, index or st.bound > 0))
@@ -845,11 +927,7 @@ class Matcher:
                 inner = it.name + "".join(ws + (self._arg(n, st, index) if role == "m" else src(n))
                                           for role, ws, n in it.parts)
                 return inner + self._scripts(it.scripts, st, None, index, True)
-            st.bound += big
-            try:
-                tail = self._scripts(it.scripts, st, None, index, not big)
-            finally:
-                st.bound -= big
+            tail = self._scripts(it.scripts, st, None, index, not big, big_op=big, integral=integral)
             return src_base(it) + tail
         out = [it.name]
         for role, ws, node in it.parts:
@@ -859,12 +937,7 @@ class Matcher:
                 out.append(ws + node.open + self._seq(node.items, st, index) + node.close)
             else:
                 out.append(ws + src(node))
-        big = word in BIG_OPS or it.name.lstrip("\\") in BIG_OPS
-        st.bound += big
-        try:
-            return "".join(out) + self._scripts(it.scripts, st, None, index, False)
-        finally:
-            st.bound -= big
+        return "".join(out) + self._scripts(it.scripts, st, None, index, False, big_op=big, integral=integral)
 
 
 def first_top_level_eq(tex: str) -> int:

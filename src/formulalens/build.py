@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from urllib.parse import unquote
 
 import yaml
 from markdown_it import MarkdownIt
@@ -20,8 +21,8 @@ from mdit_py_plugins.footnote import footnote_plugin
 from mdit_py_plugins.front_matter import front_matter_plugin
 
 from . import __version__
-from .notation import Diag, finalize, parse_macros, parse_notation
-from .texscan import Matcher, first_top_level_eq
+from .notation import Diag, finalize, looks_like_prose, parse_macros, parse_notation
+from .texscan import Matcher
 
 KATEX_VERSION = "0.19.1"
 KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@%s/dist" % KATEX_VERSION
@@ -65,12 +66,16 @@ def _slug(text: str) -> str:
 def _dashes(state):
     """'--' and '---' in prose become en and em dashes (markdown-it's replacements rule would
     also turn '(c)' into a copyright sign, which enumerations in reports do not want)."""
-    for tok in state.tokens:
-        if tok.type != "inline" or not tok.children:
-            continue
-        for c in tok.children:
+    def walk(children):
+        for c in children or []:
             if c.type == "text" and "--" in c.content:
                 c.content = c.content.replace("---", "—").replace("--", "–")
+            if c.children:
+                walk(c.children)
+
+    for tok in state.tokens:
+        if tok.type == "inline" and tok.children:
+            walk(tok.children)
 
 
 def _escaped(src: str, pos: int) -> bool:
@@ -81,33 +86,59 @@ def _escaped(src: str, pos: int) -> bool:
     return n % 2 == 1
 
 
+_OPEN_PREFIX = "([/—–“‘\"'"
+
+
+def _skip_code_span(src: str, pos: int, limit: int) -> int | None:
+    """If src[pos] opens a balanced backtick code span before limit, return index after it."""
+    j = pos
+    while j < limit and src[j] == "`":
+        j += 1
+    ticks = src[pos:j]
+    k = j
+    while True:
+        k = src.find(ticks, k, limit)
+        if k < 0:
+            return None
+        after = k + len(ticks)
+        if (k == j or src[k - 1] != "`") and (after >= limit or src[after] != "`"):
+            return after
+        k = after
+
+
 def _math_inline_dollar(allow_space: bool, allow_digits: bool, allow_double: bool):
     """The inline rule of mdit-py-plugins' dollarmath (0.7.0), with its look-behinds kept inside
-    the source. The plugin reads src[pos - 1] for a $ at position 0 of the inline source, which
-    Python takes as the last character. A table cell, list item or heading that starts with
-    $x$ and ends in a digit (or a backslash) therefore kept its math as text."""
+    the source, bounded by state.posMax, skipping code spans, and refusing to pair a currency '$'
+    with an opening '$' preceded by '(' or '/' or across a Markdown link."""
 
     def rule(state, silent):
-        src, start = state.src, state.pos
-        if src[start] != "$":
+        src, start, limit = state.src, state.pos, state.posMax
+        if start >= limit or src[start] != "$":
             return False
-        if not allow_space and (start + 1 >= len(src) or isWhiteSpace(ord(src[start + 1]))):
+        if not allow_space and (start + 1 >= limit or isWhiteSpace(ord(src[start + 1]))):
             return False
         if not allow_digits and start > 0 and src[start - 1].isdigit():
             return False
-        if _escaped(src, start) or start + 1 >= len(src):
+        if _escaped(src, start) or start + 1 >= limit:
             return False
         is_double = allow_double and src[start + 1] == "$"
         pos = start + 1 + is_double
         while True:
-            end = src.find("$", pos)
+            end = src.find("$", pos, limit)
             if end < 0:
                 return False
+            if not is_double:
+                tick = src.find("`", pos, end)
+                if tick >= 0 and not _escaped(src, tick):
+                    after = _skip_code_span(src, tick, limit)
+                    if after is not None:
+                        pos = after
+                        continue
             if _escaped(src, end):
                 pos = end + 1
                 continue
             if is_double:
-                if end + 1 >= len(src):
+                if end + 1 >= limit:
                     return False
                 if src[end + 1] != "$":
                     pos = end + 1
@@ -116,8 +147,14 @@ def _math_inline_dollar(allow_space: bool, allow_digits: bool, allow_double: boo
             break
         if not allow_space and isWhiteSpace(ord(src[end - 1])):
             return False
-        if not allow_digits and end + 1 < len(src) and src[end + 1].isdigit():
+        if not allow_digits and end + 1 < limit and src[end + 1].isdigit():
             return False
+        if not is_double:
+            if "](" in src[start + 1:end]:
+                return False
+            if (src[end - 1] in _OPEN_PREFIX and end + 1 < limit
+                    and (src[end + 1].isalpha() or src[end + 1] == "\\")):
+                return False
         text = src[start + 2:end - 1] if is_double else src[start + 1:end]
         if not text:
             return False
@@ -126,6 +163,90 @@ def _math_inline_dollar(allow_space: bool, allow_digits: bool, allow_double: boo
             token.content = text
             token.markup = "$$" if is_double else "$"
         state.pos = end + 1
+        return True
+
+    return rule
+
+
+_DOLLAR_EQNO_REV = re.compile(r"^\s*\)([^)$\r\n]+?)\(\s*\${2}")
+
+
+def _math_block_dollar(allow_labels: bool = True, allow_blank_lines: bool = True):
+    """Block $$...$$ rule: rejects single lines with multiple $$...$$ spans (so inline rules handle
+    '$$x$$ and $$y$$'), honours silent=True, and can interrupt a paragraph."""
+
+    def rule(state, startLine, endLine, silent):
+        if state.sCount[startLine] - state.blkIndent >= 4:
+            return False
+        startPos = state.bMarks[startLine] + state.tShift[startLine]
+        end = state.eMarks[startLine]
+        if startPos + 2 > end or state.src[startPos:startPos + 2] != "$$":
+            return False
+        nextLine, label, have_end = startLine, None, False
+        line_text = state.src[startPos:end]
+        stripped = line_text.strip()
+        if len(stripped) > 3:
+            if stripped.endswith("$$"):
+                if "$$" in stripped[2:-2]:
+                    return False
+                have_end = True
+                end = end - 2 - (len(line_text) - len(line_text.rstrip()))
+            else:
+                trailing_close = "$$" in line_text[2:]
+                if allow_labels:
+                    eqno = _DOLLAR_EQNO_REV.match(line_text[::-1])
+                    if eqno:
+                        if "$$" in line_text[2:len(line_text) - eqno.end()]:
+                            return False
+                        have_end = True
+                        label = eqno.group(1)[::-1]
+                        end = end - eqno.end()
+                    elif trailing_close:
+                        return False
+                elif trailing_close:
+                    return False
+        if not have_end:
+            while True:
+                nextLine += 1
+                if nextLine >= endLine:
+                    break
+                s = state.bMarks[nextLine] + state.tShift[nextLine]
+                end = state.eMarks[nextLine]
+                lt = state.src[s:end]
+                if lt.strip().endswith("$$"):
+                    have_end = True
+                    end = end - 2 - (len(lt) - len(lt.rstrip()))
+                    break
+                if lt.strip() == "" and not allow_blank_lines:
+                    break
+                if allow_labels:
+                    eqno = _DOLLAR_EQNO_REV.match(lt[::-1])
+                    if eqno:
+                        have_end = True
+                        label = eqno.group(1)[::-1]
+                        end = end - eqno.end()
+                        break
+        if not have_end:
+            return False
+        if silent:
+            return True
+        state.line = nextLine + 1
+        token = state.push("math_block_label" if label else "math_block", "math", 0)
+        token.block = True
+        if startLine == nextLine:
+            content = state.src[startPos + 2:end]
+        else:
+            parts = [state.src[startPos + 2:state.eMarks[startLine]], "\n"]
+            for ln in range(startLine + 1, nextLine):
+                parts.append(state.src[state.bMarks[ln]:state.eMarks[ln]])
+                parts.append("\n")
+            parts.append(state.src[state.bMarks[nextLine]:end])
+            content = "".join(parts)
+        token.content = content
+        token.markup = "$$"
+        token.map = [startLine, state.line]
+        if label:
+            token.info = re.sub(r"\s+", "-", label)
         return True
 
     return rule
@@ -217,6 +338,9 @@ class Builder:
         self.sym_html = {}
         self.n_links = 0
         self.uses, self.plain_uses = {}, {}      # symbol -> occurrences; outside subscripts and limits
+        self.block_symbols = {}                  # id(fence tok) -> symbols declared in that block
+        self.fn_section = {}                     # footnote id -> section where it is referenced
+        self._saved_section = None
 
     # ------------------------------------------------------------------ pipeline
 
@@ -245,13 +369,20 @@ class Builder:
               .use(attrs_plugin))
         md.inline.ruler.at("math_inline", _math_inline_dollar(allow_space=False, allow_digits=False,
                                                               allow_double=True))
+        md.block.ruler.at("math_block", _math_block_dollar(allow_labels=True, allow_blank_lines=True),
+                          {"alt": ["paragraph", "reference", "blockquote", "list"]})
         md.inline.ruler.before("attr", "fl_image_attrs", _image_attrs)
         md.core.ruler.push("fl_dashes", _dashes)
         md.core.ruler.push("fl_figures", _figures)
         self._default_fence = md.renderer.rules["fence"]
+        self._default_fn_ref = md.renderer.rules["footnote_ref"]
+        self._default_fn_open = md.renderer.rules["footnote_open"]
+        self._default_fn_close = md.renderer.rules["footnote_close"]
         for name, fn in [("math_inline", self._r_math_inline), ("math_inline_double", self._r_math_double),
                          ("math_block", self._r_math_block), ("math_block_label", self._r_math_block),
                          ("fence", self._r_fence), ("heading_open", self._r_heading_open),
+                         ("footnote_ref", self._r_footnote_ref), ("footnote_open", self._r_footnote_open),
+                         ("footnote_close", self._r_footnote_close),
                          ("front_matter", lambda *a: "")]:
             md.add_render_rule(name, fn)
         # plain functions are bound to the renderer, so these receive it first
@@ -305,8 +436,11 @@ class Builder:
             syms, d = parse_notation(tok.content, line0, self.arity)
             self.symbols += syms
             self.diags += d
+            self.block_symbols[id(tok)] = syms
         self.diags += finalize(self.symbols, self.arity)
         self.symbols = [s for s in self.symbols if s.pattern is not None]
+        for k, syms in self.block_symbols.items():
+            self.block_symbols[k] = [s for s in syms if s.pattern is not None]
         self.by_id = {s.id: s for s in self.symbols}
         self.matcher = Matcher([s.pattern for s in self.symbols], self.arity)
 
@@ -318,27 +452,67 @@ class Builder:
         footnote list to every render that sees it, so each symbol field would end with it."""
         return {k: v for k, v in env.items() if k != "footnotes"}
 
+    def _is_prose_formula(self, s) -> bool:
+        return s.formula is not None and looks_like_prose(s.formula, self.matcher.run_bases)
+
+    def _has_own_lhs(self, formula: str, sym_id: str) -> bool:
+        """True when `formula` opens with `sym_id = ...` (not a trailing '= 0' or 't = 1')."""
+        depth = 0
+        i, n = 0, len(formula)
+        eq = -1
+        while i < n:
+            ch = formula[i]
+            if ch == "\\":
+                m = re.match(r"\\(?:quad|qquad|cr|newline|implies|iff|Rightarrow|Leftrightarrow)\b|\\\\",
+                             formula[i:])
+                if m and depth == 0:
+                    return False
+                if i + 1 < n and formula[i + 1].isalpha():
+                    j = i + 2
+                    while j < n and formula[j].isalpha():
+                        j += 1
+                    i = j
+                else:
+                    i += 2
+                continue
+            if ch in "{([":
+                depth += 1
+            elif ch in "})]":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if ch in ",+-<>":
+                    return False
+                if ch == "=":
+                    eq = i
+                    break
+            i += 1
+        if eq <= 0:
+            return False
+        left = self.matcher.scan(formula[:eq + 1])
+        return ([o.sym_id for o in left.occurrences if o.lhs] == [sym_id]
+                and not any(not in_idx for _, in_idx in left.unknown))
+
     def _prepare_symbols(self, md, env):
         for s in self.symbols:
             lhs = s.pattern.lhs(s.indices)
             info = {"lhs": lhs, "index": s.is_index, "deps": [], "def": None, "defSrc": None, "defHtml": None,
                     "meaning": "", "note": "", "data": "", "group": s.group or ""}
             self._deps = []
+            is_prose = self._is_prose_formula(s)
             if s.formula is not None:
                 self.ctx = ("field", s, "formula")
-                if s.formula_is_prose:
+                if is_prose:
                     info["defHtml"] = md.renderInline(s.formula, self._field_env(env))
                 else:
                     res = self._scan(s.formula, s.line)
-                    k = first_top_level_eq(s.formula)
-                    full = k > 0 and s.id in self.matcher.scan(s.formula[:k]).ids
+                    full = self._has_own_lhs(s.formula, s.id)
                     info["def"] = res.tex if full else "%s = %s" % (lhs, res.tex)
                     info["defSrc"] = s.formula if full else "%s = %s" % (lhs, s.formula)
                     self.formulas.append((s.line, info["def"], False))
             self.formulas.append((s.line, lhs, False))
             for kind in ("formula", "meaning", "note", "data"):
                 text = getattr(s, kind)
-                if text and (kind != "formula" or s.formula_is_prose):
+                if text and (kind != "formula" or is_prose):
                     self._loose_math(text, s.line, "the entry for %s" % s.tex)
             for kind in ("meaning", "note", "data"):
                 text = getattr(s, kind)
@@ -364,7 +538,7 @@ class Builder:
         if ctx and ctx[0] == "field":
             sym, kind = ctx[1], ctx[2]
             for o in res.occurrences:
-                if kind == "formula" and not o.in_index and o.sym_id != sym.id \
+                if kind == "formula" and not o.in_index and not o.bound and o.sym_id != sym.id \
                         and not self.by_id[o.sym_id].is_index:
                     self._deps.append(o.sym_id)
             for ident, in_index in res.unknown:
@@ -406,7 +580,7 @@ class Builder:
             elif o.lhs and defines == "inline":
                 self.defined_inline.setdefault(sid, mid)
             secs = self.sections.setdefault(sid, [])
-            if not secs or secs[-1][0] != sec_id:
+            if not any(x[0] == sec_id for x in secs):
                 secs.append((sec_id, label, mid, title))
         for ident, in_index in res.unknown:
             u = self.doc_unknown.setdefault(ident, [0, line, True])
@@ -431,7 +605,8 @@ class Builder:
         inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
         title = ""
         if inline is not None and inline.children:
-            title = "".join(c.content for c in inline.children if c.type in ("text", "code_inline"))
+            title = "".join(c.content for c in inline.children
+                            if c.type in ("text", "code_inline", "math_inline", "math_inline_double"))
         elif inline is not None:
             title = inline.content
         title = title.strip()
@@ -447,6 +622,24 @@ class Builder:
             self.section = (hid, label, title)
         return '<%s id="%s">' % (tok.tag, html.escape(hid))
 
+    def _r_footnote_ref(self, tokens, idx, options, env):
+        fid = tokens[idx].meta.get("id")
+        if fid is not None:
+            self.fn_section.setdefault(fid, self.section)
+        return self._default_fn_ref(tokens, idx, options, env)
+
+    def _r_footnote_open(self, tokens, idx, options, env):
+        self._saved_section = self.section
+        fid = tokens[idx].meta.get("id")
+        self.section = self.fn_section.get(fid, ("", "", ""))
+        return self._default_fn_open(tokens, idx, options, env)
+
+    def _r_footnote_close(self, tokens, idx, options, env):
+        if self._saved_section is not None:
+            self.section = self._saved_section
+            self._saved_section = None
+        return self._default_fn_close(tokens, idx, options, env)
+
     def _r_fence(self, tokens, idx, options, env):
         tok = tokens[idx]
         info = tok.info.split()
@@ -454,12 +647,15 @@ class Builder:
         if lang == "macros":
             return ""
         if lang == "notation":
-            return "" if "hidden" in info[1:] else self._glossary()
+            if "hidden" in info[1:]:
+                return ""
+            syms = self.block_symbols.get(id(tok), self.symbols)
+            return self._glossary(syms) if syms else ""
         return self._default_fence(tokens, idx, options, env)
 
-    def _glossary(self):
+    def _glossary(self, symbols=None):
         rows, group = [], None
-        for s in self.symbols:
+        for s in (self.symbols if symbols is None else symbols):
             info = self.sym_html[s.id]
             if s.group != group and s.group:
                 rows.append('<tr class="fl-gl-group"><td colspan="3">%s</td></tr>' % html.escape(s.group))
@@ -492,8 +688,10 @@ class Builder:
             v = tok.attrGet(k)
             if v:
                 style.append("%s:%s" % (k, v if not str(v).isdigit() else str(v) + "px"))
-        if self.embed_images and not re.match(r"[a-z]+:", src_):
+        if self.embed_images and not re.match(r"(?:[a-z][a-z0-9+.-]*:|//)", src_, re.I):
             p = (self.base_dir / src_).resolve()
+            if not p.is_file():
+                p = (self.base_dir / unquote(src_)).resolve()
             if p.is_file():
                 mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
                 src_ = "data:%s;base64,%s" % (mime, base64.b64encode(p.read_bytes()).decode())
@@ -503,7 +701,8 @@ class Builder:
         named = "".join(' %s="%s"' % (k, html.escape(str(tok.attrGet(k)))) for k in ("id", "class")
                         if tok.attrGet(k))
         out = '<img src="%s" alt="%s"%s%s%s>' % (
-            html.escape(src_), html.escape(alt), named, ' style="%s"' % ";".join(style) if style else "",
+            html.escape(src_), html.escape(alt), named,
+            ' style="%s"' % html.escape(";".join(style)) if style else "",
             ' title="%s"' % html.escape(title) if title else "")
         if tok.meta.get("fl_caption"):
             out += "\n<figcaption>%s</figcaption>" % renderer.renderInline(tok.children, options, env)
@@ -540,6 +739,12 @@ class Builder:
                     self._stray_math(tok, text, line)
                     self._loose_math(text, line, "text")
                 kids = tok.children or []
+                for c in kids:
+                    if c.type == "image" and c.meta.get("fl_caption") and c.children:
+                        cap = " ".join(g.content for g in c.children if g.type == "text")
+                        if cap:
+                            self._stray_math(tok, cap, line)
+                            self._loose_math(cap, line, "text")
                 for a, b in zip(kids, kids[1:]):
                     if a.type == "image" and b.type == "text" and b.content.startswith("{"):
                         typed = b.content.split("}")[0][:40] + "}"
@@ -563,7 +768,7 @@ class Builder:
             self.diags.append(Diag(level, line, "'%s' appears in math (%s%d×) but is not declared"
                                    % (ident, where, count)))
         ends = [s for s in self.symbols if not s.is_index and not self.sym_html[s.id]["deps"]
-                and s.data is None and (s.formula is None or s.formula_is_prose)]
+                and s.data is None and (s.formula is None or self._is_prose_formula(s))]
         if ends:
             self.diags.append(Diag("info", 0, "definition chains end without data: at " + ", ".join(
                 "%s (line %d)" % (s.tex, s.line) for s in ends)))
