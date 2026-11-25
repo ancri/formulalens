@@ -192,6 +192,36 @@ def test_footnotes_stay_out_of_symbol_fields():
     assert res.html.count('class="footnotes"') == 1
 
 
+def test_image_attributes_are_read_as_pandoc_reads_them():
+    # mdit-py-plugins' attrs rule (Djot's grammar) left {width=80%} in the text
+    text = DOC.replace("## 2. Use", "![The gap $g$ by minute](gap.png){#fig:gap .wide width=80%}\n\n"
+                       "Inline ![a cup](cup.png){height=20 title='a \"cup\"'} in a sentence.\n\n## 2. Use")
+    res = Builder(text, embed_images=False).build()
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    body = res.html.split("<h2", 2)[1]
+    assert "{" not in re.sub(r'<span class="fl-math".*?</span>', "", body)
+    assert '<img src="gap.png" alt="The gap g by minute" id="fig:gap" class="wide" style="width:80%">' in body
+    assert '<img src="cup.png" alt="a cup" style="height:20px" title="a &quot;cup&quot;">' in body
+
+
+def test_an_image_alone_in_its_paragraph_is_a_figure_with_its_caption():
+    text = DOC.replace("## 2. Use", "![The gap $g$ by minute](gap.png){width=80%}\n\n"
+                       "![](bare.png)\n\nSee ![a cup](cup.png) here.\n\n## 2. Use")
+    res = Builder(text, embed_images=False).build()
+    body = res.html.split("<h2", 2)[1]
+    assert body.count("<figure") == 1 and body.count("<figcaption>") == 1
+    cap = re.search(r"<figcaption>(.*?)</figcaption>", body, re.S).group(1)
+    assert cap.startswith("The gap ") and "\\htmlData{fl=g}{g}" in cap and cap.endswith(" by minute")
+    assert '<p><img src="bare.png"' in body and "See <img" in body      # no caption, or not alone
+    assert re.search(r'<figcaption>The gap <span class="fl-math" id="fl-m\d+"', body)   # document math
+
+
+def test_attributes_after_an_image_that_cannot_be_read_are_flagged():
+    text = DOC.replace("## 2. Use", "![The gap](gap.png){width = 80%}\n\n## 2. Use")
+    msgs = [d.msg for d in Builder(text, embed_images=False).build().diags if d.level == "warning"]
+    assert any("'{width = 80%}' after an image is not read" in m for m in msgs), msgs
+
+
 def test_payload_survives_html_comment_and_script_text():
     text = DOC.replace("y[i,t]: sips taken", "y[i,t]: sips taken <!-- x --> and </script> text")
     assert "sips" in payload(build(text))["symbols"]["y"]["meaning"]

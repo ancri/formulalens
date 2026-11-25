@@ -8,6 +8,9 @@ definitions it depends on, down to the raw data. Clicking the symbol keeps the c
 ## The document
 
 - Markdown: `#` headings, lists, tables, `![caption](plot.png){width=80%}`, **bold**, `code`.
+  An image alone in its paragraph is a figure, and its caption, math included, is printed
+  under it. Readers magnify figures by hovering, sharply up to the image's own resolution, so
+  save plots about 2000 pixels wide.
 - Math: `$...$` inline, `$$...$$` on their own lines for display. Write LaTeX as for KaTeX:
   `\frac`, `\sum_{j=1}^{n}`, `\max`, `\hat k`, `\begin{aligned} ... \end{aligned}`.
 - Optional front matter at the very top:

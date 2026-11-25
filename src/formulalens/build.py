@@ -131,6 +131,67 @@ def _math_inline_dollar(allow_space: bool, allow_digits: bool, allow_double: boo
     return rule
 
 
+# one item of Pandoc's attribute list, {#id .class key=value}: a bare value holds any character
+# but a space or '}', and quoted parts may hold those too
+_ATTR_NAME = r"[A-Za-z][\w:.-]*"
+_ATTR_ITEM = re.compile(r"#(%s)|\.(%s)|(%s)=((?:\"[^\"]*\"|'[^']*'|[^\s}\"'])+)" % ((_ATTR_NAME,) * 3))
+
+
+def _image_attrs(state, silent):
+    """{width=80%} after an image, read as Pandoc reads it. mdit-py-plugins' attrs rule follows
+    Djot, where a bare value is letters and digits only and '%' opens a comment, so it gave up
+    on these and the braces printed as text."""
+    src, pos = state.src, state.pos
+    if src[pos] != "{" or state.pending or not state.tokens or state.tokens[-1].type != "image":
+        return False
+    i, items = pos + 1, []
+    while True:
+        while i < len(src) and src[i] in " \t\n":
+            i += 1
+        if i >= len(src):
+            return False
+        if src[i] == "}":
+            break
+        m = _ATTR_ITEM.match(src, i)
+        if not m:
+            return False
+        items.append(m)
+        i = m.end()
+    if not silent:
+        tok, classes = state.tokens[-1], []
+        for m in items:
+            ident, cls, key, val = m.groups()
+            if ident:
+                tok.attrSet("id", ident)
+            elif cls:
+                classes.append(cls)
+            elif key.lower() not in ("src", "alt") and not key.lower().startswith("on"):
+                tok.attrSet(key, re.sub(r"\"([^\"]*)\"|'([^']*)'", lambda q: q.group(1) or q.group(2) or "", val))
+        if classes:
+            tok.attrSet("class", " ".join(classes))
+    state.pos = i + 1
+    return True
+
+
+def _figures(state):
+    """A paragraph that holds one image with a caption and nothing else is a figure, as in
+    Pandoc: the image's alt text, math included, is printed under it."""
+    toks = state.tokens
+    for p, inline, close in zip(toks, toks[1:], toks[2:]):
+        if (p.type == "paragraph_open" and not p.hidden and close.type == "paragraph_close"
+                and inline.type == "inline" and inline.children and len(inline.children) == 1
+                and inline.children[0].type == "image" and inline.children[0].children):
+            p.meta["fl_figure"] = close.meta["fl_figure"] = True
+            inline.children[0].meta["fl_caption"] = True
+
+
+def _paragraph(renderer, tokens, idx, options, env):
+    tok = tokens[idx]
+    if tok.meta.get("fl_figure"):
+        return '<figure class="fl-figure">\n' if tok.nesting == 1 else "</figure>\n"
+    return renderer.renderToken(tokens, idx, options, env)
+
+
 class Builder:
     def __init__(self, text: str, path: str | Path | None = None, *, cdn: bool = False,
                  embed_images: bool = True):
@@ -184,13 +245,19 @@ class Builder:
               .use(attrs_plugin))
         md.inline.ruler.at("math_inline", _math_inline_dollar(allow_space=False, allow_digits=False,
                                                               allow_double=True))
+        md.inline.ruler.before("attr", "fl_image_attrs", _image_attrs)
         md.core.ruler.push("fl_dashes", _dashes)
+        md.core.ruler.push("fl_figures", _figures)
         self._default_fence = md.renderer.rules["fence"]
         for name, fn in [("math_inline", self._r_math_inline), ("math_inline_double", self._r_math_double),
                          ("math_block", self._r_math_block), ("math_block_label", self._r_math_block),
-                         ("fence", self._r_fence), ("image", self._r_image),
-                         ("heading_open", self._r_heading_open), ("front_matter", lambda *a: "")]:
+                         ("fence", self._r_fence), ("heading_open", self._r_heading_open),
+                         ("front_matter", lambda *a: "")]:
             md.add_render_rule(name, fn)
+        # plain functions are bound to the renderer, so these receive it first
+        md.add_render_rule("paragraph_open", _paragraph)
+        md.add_render_rule("paragraph_close", _paragraph)
+        md.add_render_rule("image", lambda renderer, *a: self._r_image(renderer, *a))
         return md
 
     @staticmethod
@@ -200,6 +267,8 @@ class Builder:
             tok.meta["line"] = line
             for c in tok.children or []:
                 c.meta["line"] = line
+                for g in c.children or []:          # an image's caption
+                    g.meta["line"] = line
 
     def _front_matter(self, tokens):
         for tok in tokens:
@@ -414,7 +483,7 @@ class Builder:
         return ('<table class="fl-glossary"><thead><tr><th>symbol</th><th>meaning</th>'
                 '<th>definition</th></tr></thead><tbody>%s</tbody></table>\n' % "\n".join(rows))
 
-    def _r_image(self, tokens, idx, options, env):
+    def _r_image(self, renderer, tokens, idx, options, env):
         tok = tokens[idx]
         src_ = tok.attrGet("src") or ""
         alt = "".join(c.content for c in (tok.children or []))
@@ -431,9 +500,13 @@ class Builder:
             else:
                 self.diags.append(Diag("warning", tok.meta.get("line", 0), "image not found: %s" % src_))
         title = tok.attrGet("title")
-        out = '<img src="%s" alt="%s"%s%s>' % (
-            html.escape(src_), html.escape(alt), ' style="%s"' % ";".join(style) if style else "",
+        named = "".join(' %s="%s"' % (k, html.escape(str(tok.attrGet(k)))) for k in ("id", "class")
+                        if tok.attrGet(k))
+        out = '<img src="%s" alt="%s"%s%s%s>' % (
+            html.escape(src_), html.escape(alt), named, ' style="%s"' % ";".join(style) if style else "",
             ' title="%s"' % html.escape(title) if title else "")
+        if tok.meta.get("fl_caption"):
+            out += "\n<figcaption>%s</figcaption>" % renderer.renderInline(tok.children, options, env)
         return out
 
     # ------------------------------------------------------------------ lint
@@ -461,10 +534,18 @@ class Builder:
     def _lint_text(self, tokens):
         for tok in tokens:
             if tok.type == "inline":
+                line = tok.meta.get("line", 0)
                 text = " ".join(c.content for c in tok.children or [] if c.type == "text")
                 if text:
-                    self._stray_math(tok, text, tok.meta.get("line", 0))
-                    self._loose_math(text, tok.meta.get("line", 0), "text")
+                    self._stray_math(tok, text, line)
+                    self._loose_math(text, line, "text")
+                kids = tok.children or []
+                for a, b in zip(kids, kids[1:]):
+                    if a.type == "image" and b.type == "text" and b.content.startswith("{"):
+                        typed = b.content.split("}")[0][:40] + "}"
+                        self.diags.append(Diag("warning", line, "text: '%s' after an image is not read as "
+                                               "attributes and prints as typed; write them as Pandoc does, "
+                                               "e.g. {width=80%%}" % typed))
 
     def _lint(self):
         used_by_defs = {d for i in self.sym_html.values() for d in i["deps"]}

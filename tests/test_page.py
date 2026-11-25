@@ -224,14 +224,32 @@ def test_index_tooltips_in_cards_have_no_raw_htmldata(page):
     page.keyboard.press("Escape")
 
 
-def _wheel_over(page, selector, dy=400):
-    box = page.locator(selector).first.bounding_box()
-    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + min(box["height"] / 2, 300))
-    before = page.evaluate("() => [scrollY, document.getElementById('fl-aside').scrollTop]")
+SCROLLS = """() => [Math.round(scrollY), Math.round(document.getElementById('fl-aside').scrollTop),
+                    Math.round(document.getElementById('fl-preview').scrollTop)]"""
+SPARE = "(sel) => { const b = document.querySelector(sel); return b.scrollHeight - b.clientHeight; }"
+
+
+def _settled(page):
+    # the browser animates a wheel scroll; wait until it has stopped
+    page.wait_for_timeout(120)
+    last = page.evaluate(SCROLLS)
+    for _ in range(30):
+        page.wait_for_timeout(80)
+        now = page.evaluate(SCROLLS)
+        if now == last:
+            break
+        last = now
+    return last
+
+
+def _wheel_over(page, selector, dy=400, move=True):
+    """[page, margin, hover card] scroll positions before and after one wheel turn over selector"""
+    if move:
+        box = page.locator(selector).first.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + min(box["height"] / 2, 300))
+    before = _settled(page)
     page.mouse.wheel(0, dy)
-    page.wait_for_timeout(150)
-    after = page.evaluate("() => [scrollY, document.getElementById('fl-aside').scrollTop]")
-    return before, after
+    return before, _settled(page)
 
 
 def test_wheel_over_the_empty_margin_scrolls_the_page(page):
@@ -241,21 +259,163 @@ def test_wheel_over_the_empty_margin_scrolls_the_page(page):
     assert after[0] - before[0] >= 300
 
 
-def test_wheel_over_a_kept_card_scrolls_the_page_not_the_margin(page):
-    page.evaluate("() => scrollTo(0, 0)")
+def test_wheel_over_kept_cards_taller_than_the_margin_scrolls_them_and_not_the_page(page):
+    page.evaluate("() => scrollTo(0, 600)")
     page.evaluate("formulalens.pin('s'); formulalens.pin('epsilon'); formulalens.pin('F')")
-    assert page.evaluate("() => { const a = document.getElementById('fl-aside'); "
-                         "return a.scrollHeight > a.clientHeight; }")              # more than fits
-    before, after = _wheel_over(page, '#fl-aside .fl-card[data-card="s"]')
-    assert after[0] - before[0] >= 300 and after[1] == before[1]
-    page.keyboard.press("Escape")
+    try:
+        spare = page.evaluate(SPARE, "#fl-aside")
+        assert spare > 400                                               # more than fits
+        page.evaluate("() => { document.getElementById('fl-aside').scrollTop = 0; }")
+        before, after = _wheel_over(page, '#fl-aside .fl-card[data-card="s"]')
+        assert after[0] == before[0] and after[1] - before[1] >= 300
+        # at either end the wheel stops there; a new turn after a pause is not handed to the page
+        for top, dy in ((0, -400), (spare, 400)):
+            page.evaluate("(y) => { document.getElementById('fl-aside').scrollTop = y; }", top)
+            page.wait_for_timeout(700)
+            before, after = _wheel_over(page, '#fl-aside .fl-card[data-card="s"]', dy=dy, move=False)
+            assert after == before, (top, dy, before, after)
+    finally:
+        page.keyboard.press("Escape")
 
 
-def test_wheel_over_a_hover_card_scrolls_the_page(page):
+def test_wheel_over_a_kept_card_that_fits_moves_nothing_and_below_it_the_page(page):
+    page.evaluate("() => scrollTo(0, 600)")
+    page.evaluate("formulalens.pin('W')")
+    try:
+        assert page.evaluate(SPARE, "#fl-aside") < 1
+        for dy in (400, -400):
+            before, after = _wheel_over(page, '#fl-aside .fl-card[data-card="W"]', dy=dy)
+            assert after == before, (dy, before, after)
+        card = page.locator('#fl-aside .fl-card[data-card="W"]').bounding_box()
+        page.mouse.move(card["x"] + card["width"] / 2, card["y"] + card["height"] + 150)
+        page.wait_for_timeout(700)
+        before, after = _wheel_over(page, "#fl-aside", move=False)
+        assert after[0] - before[0] >= 300
+    finally:
+        page.keyboard.press("Escape")
+
+
+def test_wheel_over_a_hover_card_that_fits_moves_nothing(page):
     page.evaluate("() => scrollTo(0, 0)")
     page.locator('.fl-doc [data-fl="s"]').first.hover()
     page.wait_for_timeout(100)
-    before, after = _wheel_over(page, "#fl-preview", dy=200)
-    assert after[0] - before[0] >= 150
-    page.mouse.move(1, 1)
-    page.wait_for_timeout(300)
+    try:
+        assert page.evaluate(SPARE, "#fl-preview") < 1
+        before, after = _wheel_over(page, "#fl-preview", dy=200)
+        assert after == before
+        assert page.locator('#fl-preview .fl-card[data-card="s"]').is_visible()
+    finally:
+        page.mouse.move(1, 1)
+        page.wait_for_timeout(300)
+
+
+def test_wheel_over_a_hover_card_taller_than_the_window_scrolls_it_and_not_the_page(page):
+    page.set_viewport_size({"width": 1440, "height": 380})
+    try:
+        sym = page.locator('.fl-doc [data-fl="s"]').nth(1)
+        sym.evaluate("e => e.scrollIntoView({block: 'center'})")
+        sym.hover()
+        page.wait_for_timeout(100)
+        spare = page.evaluate(SPARE, "#fl-preview")
+        assert spare > 100                                               # the card does not fit
+        before, after = _wheel_over(page, "#fl-preview", dy=200)
+        assert after[0] == before[0] and after[2] - before[2] >= 150
+        assert page.locator('#fl-preview .fl-card[data-card="s"]').is_visible()
+        page.evaluate("(y) => { document.getElementById('fl-preview').scrollTop = y; }", spare)
+        page.wait_for_timeout(700)
+        before, after = _wheel_over(page, "#fl-preview", dy=200, move=False)
+        assert after == before
+    finally:
+        page.mouse.move(1, 1)
+        page.wait_for_timeout(300)
+        page.set_viewport_size({"width": 1440, "height": 900})
+
+
+FIG_DOC = r"""## 1. Cooling
+
+The tea cools as $T_t = T_a + (T_0 - T_a) \exp(-k t)$.
+
+![Readings of $T$ and the fitted curve](cooling.svg){width=90%}
+
+A linked image, [![a cup](cooling.svg){width=60}](https://example.com), is not a figure.
+
+```notation
+index t: minute
+T[t]: temperature of the tea
+    data: made-up readings
+T_a: temperature of the room
+    data: made up
+T_0: temperature at pouring
+k: cooling rate
+```
+"""
+# twice as wide as the column it is shown in: labels at either end, to tell what the lens shows
+FIG_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="800" viewBox="0 0 1600 800">'
+           '<rect width="1600" height="800" fill="#fff"/><rect width="800" height="400" fill="#4C72B0"/>'
+           '<text x="1300" y="700" font-size="48">label</text></svg>')
+LENS = """() => {
+  const q = s => document.querySelector(s), box = el => { const r = el.getBoundingClientRect();
+    return {left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height}; };
+  const lens = q('.fl-lens'), pic = q('.fl-lens img');
+  const m = /translate\\(([-\\d.e]+)px, ?([-\\d.e]+)px\\)/.exec(pic.style.transform);
+  return {shown: !lens.hidden, lens: box(lens), frame: box(q('.fl-frame')), fig: box(q('.fl-doc img.fl-fig')),
+          aside: box(q('#fl-aside')), picW: parseFloat(pic.style.width), tx: m && +m[1], ty: m && +m[2],
+          zoom: parseFloat(q('.fl-lens-tag').textContent), vh: innerHeight};
+}"""
+
+
+@pytest.fixture()
+def figpage(page, tmp_path):
+    (tmp_path / "cooling.svg").write_text(FIG_SVG)
+    (tmp_path / "fig.md").write_text(FIG_DOC)
+    res, out = build_file(tmp_path / "fig.md")
+    assert not res.errors and not [d for d in res.diags if d.level == "warning"], res.diags
+    pg = page.context.browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.goto(out.as_uri())
+    pg.wait_for_timeout(300)
+    yield pg
+    assert errors == []
+    pg.close()
+
+
+def test_hovering_a_figure_magnifies_the_part_under_the_pointer_in_the_margin(figpage):
+    pg = figpage
+    assert pg.locator(".fl-doc img.fl-fig").count() == 1            # the linked image is left alone
+    assert "Hover a figure" in pg.locator(".fl-hint").inner_text()
+    fig = pg.locator(".fl-doc img.fl-fig").bounding_box()
+    pg.mouse.move(fig["x"] + fig["width"] * 0.8, fig["y"] + fig["height"] * 0.8)
+    pg.wait_for_timeout(100)
+    s = pg.evaluate(LENS)
+    assert s["shown"] and abs(s["lens"]["left"] - s["aside"]["left"]) < 1
+    assert 0 <= s["lens"]["top"] and s["lens"]["bottom"] <= s["vh"]
+    f, fr = s["fig"], s["frame"]
+    z = s["picW"] / f["width"]
+    assert 1.9 < z < 2.6 and abs(z - s["zoom"]) < 0.06             # the svg is 1600 px wide
+    assert f["left"] <= fr["left"] and fr["right"] <= f["right"] + 0.5 and fr["bottom"] <= f["bottom"] + 0.5
+    # the lens shows what the frame covers, magnified
+    assert abs(s["tx"] + (fr["left"] - f["left"]) * z) < 1 and abs(s["ty"] + (fr["top"] - f["top"]) * z) < 1
+    assert abs(fr["width"] * z - s["lens"]["width"]) < 1
+    pg.keyboard.press("+")
+    assert abs(pg.evaluate(LENS)["picW"] / f["width"] - z * 1.25) < 0.01
+    pg.mouse.move(2, 2)
+    pg.wait_for_timeout(100)
+    assert not pg.evaluate(LENS)["shown"]
+
+
+def test_clicking_a_figure_shows_it_whole_until_esc_which_keeps_the_cards(figpage):
+    pg = figpage
+    pg.evaluate("formulalens.pin('k')")
+    pg.locator(".fl-doc img.fl-fig").click()
+    full = pg.evaluate("""() => { const f = document.querySelector('.fl-full'); if (!f) return null;
+      const r = f.querySelector('img').getBoundingClientRect();
+      return {w: r.width, top: r.top, bottom: r.bottom, cap: f.querySelector('.fl-full-cap').textContent}; }""")
+    assert full and full["w"] > 1000 and 0 <= full["top"] and full["bottom"] <= 900
+    assert full["cap"].startswith("Readings of") and "fitted curve" in full["cap"]
+    pg.keyboard.press("Escape")
+    assert pg.locator(".fl-full").count() == 0
+    assert pg.locator('#fl-aside .fl-card[data-card="k"]').count() == 1
+    pg.locator(".fl-doc img.fl-fig").click()
+    pg.mouse.click(5, 5)                                            # a click anywhere closes it too
+    assert pg.locator(".fl-full").count() == 0

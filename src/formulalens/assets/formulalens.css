@@ -60,6 +60,12 @@ body {
   overflow-x: auto; text-align: left; font-size: .86em; line-height: 1.4; }
 .fl-doc pre code { font-size: 1em; }
 .fl-doc img { display: block; max-width: 100%; height: auto; margin: 1.2em auto; }
+.fl-doc img.fl-fig { cursor: zoom-in; }
+/* an image alone in its paragraph is a figure, with its alt text as the caption */
+.fl-doc figure { margin: 1.3em 0 1.5em; }
+.fl-doc figure img { margin: 0 auto; }
+.fl-doc figcaption { max-width: 40rem; margin: .55em auto 0; font-size: .93em; line-height: 1.4;
+  text-align: center; hyphens: manual; }
 .fl-doc blockquote { margin: 1em 2em; color: #333; }
 .fl-doc hr { border: 0; border-top: 1px solid var(--fl-line); margin: 2em 0; }
 
@@ -158,6 +164,28 @@ body {
 .fl-gl-note { color: var(--fl-muted); }
 .fl-glossary tr:target { animation: fl-flash 1.8s ease-out; }
 
+/* the magnifier: the part of a figure under the pointer, in the margin, and its frame */
+.fl-lens { position: fixed; z-index: 55; overflow: hidden; pointer-events: none; background: #fff;
+  border: 1px solid var(--fl-line); border-radius: 5px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .17), 0 1px 3px rgba(0, 0, 0, .08); }
+.fl-lens img { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; }
+.fl-lens-tag { position: absolute; left: 0; right: 0; bottom: 0; height: 20px; padding: 0 8px; overflow: hidden;
+  border-top: 1px solid var(--fl-line); background: var(--fl-card); color: var(--fl-faint);
+  font: 11.5px/19px var(--fl-ui); text-align: right; white-space: nowrap; }
+.fl-frame { position: fixed; z-index: 45; pointer-events: none; border: 2px solid rgba(200, 162, 0, .9);
+  border-radius: 2px; }
+.fl-lens[hidden], .fl-frame[hidden] { display: none; }
+
+/* a figure shown whole, over the page */
+.fl-full { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 100; cursor: zoom-out;
+  background: rgba(20, 20, 22, .88); }
+.fl-full img { position: absolute; background: #fff; box-shadow: 0 10px 40px rgba(0, 0, 0, .45); }
+.fl-full-cap { position: absolute; color: #e8e8e8; font-size: 15px; line-height: 1.4; text-align: center; }
+.fl-full-cap [data-fl] { cursor: inherit; }
+.fl-full-close { position: absolute; width: 42px; height: 42px; border: 0; background: none; color: #ddd;
+  font: 30px/1 var(--fl-ui); cursor: pointer; }
+.fl-full-close:hover { color: #fff; }
+
 /* narrow windows: the margin becomes a drawer on the right */
 @media (max-width: 1260px) {
   .fl-page { grid-template-columns: minmax(0, var(--fl-main)); }
@@ -169,7 +197,7 @@ body {
   .fl-aside.fl-has-cards { transform: none; }
 }
 @media print {
-  .fl-aside, .fl-preview { display: none !important; }
+  .fl-aside, .fl-preview, .fl-lens, .fl-frame, .fl-full { display: none !important; }
   .fl-page { display: block; padding: 0; }
   .fl-doc { padding: 0; }
   body { font-size: 10.5pt; }

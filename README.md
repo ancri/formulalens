@@ -80,14 +80,19 @@ as `gdp`, fixed subscripts such as `T_a`, decorations such as `\hat k`) are in t
 | Click a symbol inside a card | folds or unfolds its definition; a symbol that is not an input opens in place |
 | `↑` in a card | that symbol is already defined higher up; click to go there |
 | *defined in §1* | jumps to the equation that defines it; the browser's Back returns |
-| Esc | closes every card |
-| Scroll anywhere in the margin | scrolls the page; hovering a symbol whose card is kept brings that card into view |
+| Hover a figure | the margin shows the part under the pointer, magnified, and a frame on the figure marks it; `+` and `-` change the magnification |
+| Click a figure | shows it whole, as large as the window allows; a click or Esc closes it |
+| Esc | closes every card (a figure shown whole closes first) |
+| Scroll over a card | never moves the page. Scrolls the cards if they are taller than the window (the kept cards in the margin, or a hover card) and stops at their ends; over a card that fits, does nothing |
+| Scroll over the empty margin | scrolls the page. Hovering a symbol whose card is kept brings that card into view |
 | Copy a selection | formulas become their LaTeX source in `$...$` (`$$` blocks for display), links become `[text](url)`, table cells tab-separated |
 
 The card always lands as close to its symbol as it can while fully on screen, also when the
 page is pinch-zoomed or shown inside a frame. Below 1260 px of width the margin becomes a
-drawer over the right edge of the page. The notation block also renders as a glossary table
-where it stands (`notation hidden` drops it).
+drawer over the right edge of the page, and figures are not magnified on hover; a click still
+shows them whole. The notation block also renders as a glossary table where it stands
+(`notation hidden` drops it). An image alone in its paragraph is a figure, captioned with its
+alt text, as in Pandoc; Pandoc's attributes after an image, such as `{width=80%}`, are read.
 
 ## How it works
 

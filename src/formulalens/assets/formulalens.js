@@ -464,16 +464,22 @@
   preview.addEventListener("mouseenter", function () { clearTimeout(hideTimer); });
   preview.addEventListener("mouseleave", scheduleHide);
 
-  // The margin never scrolls under the wheel: the wheel there, over its cards included,
-  // always scrolls the page. Ctrl+wheel is a trackpad pinch and is left to the browser.
-  function wheelToPage(e) {
-    if (e.ctrlKey || e.defaultPrevented) return;
-    var k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
-    window.scrollBy(e.deltaX * k, e.deltaY * k);
-    e.preventDefault();
+  // The wheel over a card never scrolls the page. It scrolls the cards when they hold more than
+  // fits, and stops at their ends: the kept cards when they are taller than the margin, then
+  // over all of the margin, so that the gaps between cards passing under the pointer do not
+  // hand the wheel to the page; a hover card when it is taller than the window. Over a card
+  // that fits it does nothing. Over the empty part of the margin it scrolls the page.
+  // (CSS overscroll-behavior: contain would stop the ends too, but in Chrome it also keeps the
+  // wheel from the page over a margin that has nothing to scroll.)
+  // Sideways scrolls (wide formulas), Shift+wheel and Ctrl+wheel (a pinch) are left as they are.
+  function wheelOverCards(e) {
+    if (e.ctrlKey || e.shiftKey || !e.deltaY) return;
+    var box = e.currentTarget, spare = box.scrollHeight - box.clientHeight;
+    if (spare < 1 ? e.target.closest && e.target.closest(".fl-card")
+                  : e.deltaY < 0 ? box.scrollTop < 1 : box.scrollTop > spare - 1) e.preventDefault();
   }
-  aside.addEventListener("wheel", wheelToPage, {passive: false});
-  preview.addEventListener("wheel", wheelToPage, {passive: false});
+  aside.addEventListener("wheel", wheelOverCards, {passive: false});
+  preview.addEventListener("wheel", wheelOverCards, {passive: false});
 
   document.addEventListener("click", function (e) {
     var t = e.target;
@@ -493,7 +499,10 @@
   });
 
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape") { hidePreview(); pins.slice().forEach(function (p) { unpin(p.id); }); }
+    if (e.key !== "Escape") return;
+    if (full) { closeFull(); return; }           // a figure shown whole closes first
+    hidePreview();
+    pins.slice().forEach(function (p) { unpin(p.id); });
   });
 
   var resizeTimer = 0;
@@ -501,6 +510,171 @@
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(function () { fit(document); }, 150);
   });
+
+  // ---------------------------------------------------------------- figures
+  // Hover a figure: the margin shows the part of it under the pointer, magnified, and a frame
+  // on the figure marks that part; + and - change the magnification. Click a figure: it fills
+  // the window until a click or Esc. Where the margin is a drawer (a narrow window) there is
+  // no room beside the figure for the magnifier, and a figure only opens on a click.
+
+  var lens = h("div", "fl-lens"), lensPic = document.createElement("img"), lensTag = h("div", "fl-lens-tag");
+  var frame = h("div", "fl-frame"), lensFig = null, lensAt = null, lensZoom = 0, lensRaf = 0, full = null;
+  lens.hidden = frame.hidden = true;
+  lensPic.alt = "";
+  lens.appendChild(lensPic);
+  lens.appendChild(lensTag);
+  document.body.appendChild(frame);
+  document.body.appendChild(lens);
+  each(doc.querySelectorAll("img"), function (img) { if (!img.closest("a")) img.classList.add("fl-fig"); });
+
+  function figureAt(t) {
+    var img = t && t.closest ? t.closest("img.fl-fig") : null;
+    return img && doc.contains(img) ? img : null;
+  }
+
+  function box(el, x, y, w, ht) {
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    el.style.width = w + "px";
+    el.style.height = ht + "px";
+  }
+
+  // the image's own resolution against its size on the page, kept between 2x and 2.5x
+  function zoomOf(img, r) { return lensZoom || Math.max(2, Math.min(2.5, (img.naturalWidth || r.width) / r.width)); }
+
+  function showLens(img, x, y) {
+    var r = img.getBoundingClientRect();
+    if (getComputedStyle(aside).position !== "sticky" || r.width < 40 || r.height < 20) { hideLens(); return; }
+    var a = aside.getBoundingClientRect(), v = viewBox(), z = zoomOf(img, r), tag = 20;
+    var lw = Math.min(a.width, r.width * z);
+    var lh = Math.min(v.bottom - v.top - 16 - tag, Math.max(r.height, 0.75 * a.width), r.height * z);
+    var fw = lw / z, fh = lh / z;                                 // the part of the figure shown
+    var fx = Math.max(r.left, Math.min(x - fw / 2, r.right - fw));
+    var fy = Math.max(r.top, Math.min(y - fh / 2, r.bottom - fh));
+    if (lensFig !== img) {
+      lensFig = img;
+      lensPic.src = img.currentSrc || img.src;
+      hidePreview();
+      setHot(null);
+    }
+    // level with the figure, which keeps it still while the pointer moves; the line under the
+    // view says how to change it
+    lh += tag;
+    box(lens, a.left, Math.max(v.top + 8, Math.min(r.top + (r.height - lh) / 2, v.bottom - 8 - lh)), lw, lh);
+    box(frame, fx, fy, fw, fh);
+    lensPic.style.width = r.width * z + "px";
+    lensPic.style.height = r.height * z + "px";
+    lensPic.style.transform = "translate(" + (r.left - fx) * z + "px," + (r.top - fy) * z + "px)";
+    lensTag.textContent = (Math.round(z * 10) / 10) + "×  ·  + and − zoom  ·  click: whole figure";
+    lens.hidden = frame.hidden = false;
+    aside.classList.add("fl-previewing");
+  }
+
+  function hideLens() {
+    lensAt = null;
+    if (!lensFig) return;
+    lensFig = null;
+    lens.hidden = frame.hidden = true;
+    if (!shown) aside.classList.remove("fl-previewing");
+  }
+
+  document.addEventListener("mousemove", function (e) {
+    var img = full ? null : figureAt(e.target);
+    if (!img) { hideLens(); return; }
+    lensAt = {x: e.clientX, y: e.clientY, img: img};
+    if (!lensRaf) lensRaf = requestAnimationFrame(function () {
+      lensRaf = 0;
+      if (lensAt) showLens(lensAt.img, lensAt.x, lensAt.y);
+    });
+  });
+  document.addEventListener("mouseout", function (e) { if (!e.relatedTarget) hideLens(); });
+  window.addEventListener("scroll", function () {
+    if (!lensFig || !lensAt) return;            // the page moved under a pointer that did not
+    var img = figureAt(document.elementFromPoint(lensAt.x, lensAt.y));
+    if (img) { lensAt.img = img; showLens(img, lensAt.x, lensAt.y); } else hideLens();
+  }, {passive: true});
+
+  document.addEventListener("keydown", function (e) {
+    if (!lensFig || !lensAt || e.ctrlKey || e.metaKey || e.altKey) return;
+    var k = e.key === "+" || e.key === "=" ? 1.25 : e.key === "-" || e.key === "_" ? 0.8 : 0;
+    if (!k) return;
+    lensZoom = Math.max(1.25, Math.min(8, zoomOf(lensFig, lensFig.getBoundingClientRect()) * k));
+    showLens(lensFig, lensAt.x, lensAt.y);
+    e.preventDefault();
+  });
+
+  function openFull(img) {
+    hideLens();
+    hidePreview();
+    setHot(null);
+    full = h("div", "fl-full");
+    full.setAttribute("role", "dialog");
+    full.setAttribute("aria-label", img.alt || "Figure");
+    var pic = document.createElement("img");
+    pic.src = img.currentSrc || img.src;
+    pic.alt = img.alt;
+    full.appendChild(pic);
+    var fig = img.closest("figure"), fc = fig && fig.querySelector("figcaption");
+    if (fc) {
+      var cap = full.appendChild(h("div", "fl-full-cap", fc.innerHTML));
+      each(cap.querySelectorAll("[id]"), function (el) { el.removeAttribute("id"); });
+    }
+    var x = full.appendChild(h("button", "fl-full-close", "×"));
+    x.title = "Close (Esc)";
+    x.setAttribute("aria-label", "Close");
+    full.flImg = img;
+    full.addEventListener("wheel", function (e) { if (!e.ctrlKey) e.preventDefault(); }, {passive: false});
+    document.body.appendChild(full);
+    layFull(viewBox());
+    // in a frame taller than the window, fit the figure to the part of the frame on screen
+    if (window.IntersectionObserver) {
+      var io = new IntersectionObserver(function (es) {
+        io.disconnect();
+        var b = viewBox(), v = es[es.length - 1].intersectionRect;
+        if (full && v.height > 80 && (v.top > b.top + 1 || v.bottom < b.bottom - 1))
+          layFull({left: b.left, right: b.right, top: Math.max(b.top, v.top), bottom: Math.min(b.bottom, v.bottom)});
+      });
+      io.observe(full);
+    }
+  }
+
+  // as large as the visible part of the window allows, up to twice the image's own size
+  function layFull(b) {
+    var img = full.flImg, pic = full.firstChild, cap = full.querySelector(".fl-full-cap");
+    var pad = 24, bw = b.right - b.left, bh = b.bottom - b.top, ch = 0;
+    if (cap) {
+      cap.style.left = b.left + pad + "px";
+      cap.style.width = bw - 2 * pad + "px";
+      ch = cap.offsetHeight + 12;
+    }
+    var nw = img.naturalWidth || img.offsetWidth, nh = img.naturalHeight || img.offsetHeight;
+    var s = Math.max(0.05, Math.min((bw - 2 * pad) / nw, (bh - 2 * pad - ch) / nh, 2));
+    var w = nw * s, ht = nh * s, top = b.top + Math.max(pad, (bh - ht - ch) / 2);
+    box(pic, b.left + (bw - w) / 2, top, w, ht);
+    if (cap) cap.style.top = top + ht + 12 + "px";
+    var x = full.querySelector(".fl-full-close");
+    x.style.left = b.right - 48 + "px";
+    x.style.top = b.top + 6 + "px";
+  }
+
+  function closeFull() {
+    if (!full) return;
+    full.parentNode.removeChild(full);
+    full = null;
+  }
+
+  document.addEventListener("click", function (e) {
+    if (full) { if (full.contains(e.target)) closeFull(); return; }
+    var img = figureAt(e.target);
+    if (img) openFull(img);
+  });
+  window.addEventListener("resize", function () { hideLens(); if (full) layFull(viewBox()); });
+
+  if (doc.querySelector("img.fl-fig")) {
+    var hint = aside.querySelector(".fl-hint");
+    if (hint) hint.appendChild(document.createTextNode(" Hover a figure to see it magnified here; + and − "
+      + "change the magnification. Click it to see the whole figure as large as the window allows."));
+  }
 
   // ---------------------------------------------------------------- copy and paste
   // A selection that touches a formula or a link is copied as plain text: each formula as its
@@ -561,7 +735,9 @@
       });
       each(frag.querySelectorAll(".fl-badge"), function (b) { b.textContent = "[" + b.textContent.toLowerCase() + "] "; });
       each(frag.querySelectorAll("img"), function (img) {
-        img.parentNode.replaceChild(document.createTextNode(img.alt ? "[image: " + img.alt + "]" : ""), img);
+        var fig = img.closest("figure"), captioned = fig && fig.querySelector("figcaption");
+        img.parentNode.replaceChild(document.createTextNode(
+          captioned ? "[image]" : img.alt ? "[image: " + img.alt + "]" : ""), img);
       });
       // the page's styles would hide pieces of a card cut loose from their parent (a folded
       // body, say); without classes the copy is laid out by the browser's defaults only
