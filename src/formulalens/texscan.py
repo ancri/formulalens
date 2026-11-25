@@ -35,7 +35,7 @@ ACCENTS = {"hat": "hat", "widehat": "hat", "tilde": "tilde", "widetilde": "tilde
            "underbar": "underline"}
 
 # math fonts: the argument is one styled symbol, matched whole (\mathit is plain italic)
-MATH_FONTS = {"mathrm": "rm", "operatorname": "rm", "mathup": "rm", "mathit": "it",
+MATH_FONTS = {"mathrm": "rm", "operatorname": "rm", "operatorname*": "rm", "mathup": "rm", "mathit": "it",
               "mathbf": "bf", "boldsymbol": "bf", "bm": "bf", "pmb": "bf", "mathbb": "bb",
               "mathcal": "cal", "mathfrak": "frak", "mathscr": "scr", "mathsf": "sf",
               "mathtt": "tt"}
@@ -50,7 +50,8 @@ SPACING = frozenset(r"\, \; \: \! \> \  \quad \qquad \enspace \thinspace \medspa
 
 # Arguments of commands whose arguments are not plain math groups:
 #   m  math argument (scanned)          r  raw argument (copied verbatim)
-#   o  optional [..] math argument      d  one delimiter token (copied verbatim)
+#   o  optional [..] math argument      R  optional [..] raw argument (copied verbatim)
+#   d  one delimiter token (copied verbatim)
 #   k  a TeX dimension, as in \kern 3mu
 ARGSPEC = {
     **{n: "mm" for n in "frac dfrac tfrac cfrac binom dbinom tbinom overset underset stackrel".split()},
@@ -58,8 +59,9 @@ ARGSPEC = {
                         "sout mathop mathbin mathrel mathord mathopen mathclose mathpunct mathinner "
                         "substack overleftarrow overleftrightarrow underleftarrow underrightarrow "
                         "underleftrightarrow overgroup undergroup utilde").split()},
-    **{n: "om" for n in ("sqrt smash xrightarrow xleftarrow xleftrightarrow xRightarrow xLeftarrow "
+    **{n: "om" for n in ("sqrt xrightarrow xleftarrow xleftrightarrow xRightarrow xLeftarrow "
                          "xLeftrightarrow xmapsto xhookrightarrow xhookleftarrow xlongequal").split()},
+    "smash": "Rm", "rule": "Rrr",
     "color": "r", "textcolor": "rm", "colorbox": "rr", "fcolorbox": "rrr", "href": "rm", "url": "r",
     "htmlData": "rm", "htmlClass": "rm", "htmlId": "rm", "htmlStyle": "rm", "raisebox": "rm",
     "label": "r", "tag": "r", "ref": "r", "eqref": "r", "hspace": "r", "vspace": "r",
@@ -68,6 +70,8 @@ ARGSPEC = {
                         "Biggr bigm Bigm biggm Biggm").split()},
     **{n: "k" for n in "kern mkern mskip hskip".split()},
 }
+# commands that take an optional trailing '*' before their arguments
+STAR_CMDS = frozenset({"operatorname", "hspace", "vspace", "tag"})
 # environments with a column-spec argument after their name
 ARRAY_ENVS = frozenset({"array", "darray", "subarray", "alignat", "alignat*", "alignedat", "tabular"})
 
@@ -260,6 +264,20 @@ class _Parser:
                     break
         return Raw("".join(out))
 
+    def parse_opt_raw(self):
+        depth, out = 0, []
+        while self.i < len(self.toks):
+            kind, text = self.toks[self.i]
+            self.i += 1
+            out.append(text)
+            if kind == "lb":
+                depth += 1
+            elif kind == "rb":
+                depth = max(0, depth - 1)
+            elif kind == "other" and text == "]" and depth == 0:
+                break
+        return Raw("".join(out))
+
     def parse_dim(self):
         out = []
         while self._at()[0] == "ws":
@@ -280,11 +298,15 @@ class _Parser:
         if kind == "lb":
             return self.parse_group()
         self.i += 1
+        if kind == "csym" and text == "\\\\" and self._at() == ("other", "["):
+            cmd = Cmd(text)
+            cmd.parts.append(("R", "", self.parse_opt_raw()))
+            return cmd
         if kind != "cs":
             return Leaf(kind, text)
         cmd = Cmd(text)
         word = text[1:]
-        if word == "operatorname" and self._at()[1] == "*":
+        if word in STAR_CMDS and self._at()[1] == "*":
             cmd.name += "*"
             self.i += 1
         if word in ACCENTS or word in MATH_FONTS:
@@ -309,6 +331,15 @@ class _Parser:
                         close = "]"
                         self.i += 1
                     cmd.parts.append(("o", ws, Group(items, "[", close)))
+                continue
+            if role == "R":
+                j = self.i
+                while self._at(j)[0] == "ws":
+                    j += 1
+                if self._at(j) == ("other", "["):
+                    ws = "".join(t for _, t in self.toks[self.i:j])
+                    self.i = j
+                    cmd.parts.append(("R", ws, self.parse_opt_raw()))
                 continue
             ws = self._skip_ws()
             if role == "m":
@@ -393,7 +424,7 @@ def canon_base(node) -> str:
         return "\\%s{%s}" % (ACCENTS[word], canon(arg) if arg is not None else "")
     out = [node.name]
     for role, _, n in node.parts:
-        out.append("{" + (canon(n) if role != "r" else src(n)) + "}")
+        out.append("{" + (canon(n) if role not in ("r", "R") else src(n)) + "}")
     return "".join(out)
 
 
@@ -417,6 +448,24 @@ def split_items(s: str) -> tuple:
 # ------------------------------------------------------------------------------ patterns
 
 _RUN = re.compile(r"[A-Za-z][A-Za-z0-9]*\Z")
+_PRIMES = re.compile(r"(?:\\prime)+\Z")
+
+
+def _extract_scripts(scripts):
+    sub = sup = None
+    primes = 0
+    for marker, _, node in scripts:
+        if marker == "_" and sub is None:
+            sub = split_items(canon(node))
+        elif marker == "'":
+            primes += 1
+        elif marker == "^" and sup is None:
+            c = canon(node)
+            if _PRIMES.match(c):
+                primes += c.count("\\prime")
+            else:
+                sup = split_items(c)
+    return sub, sup, primes
 
 
 @dataclass
@@ -428,6 +477,7 @@ class Pattern:
     base_src: str = ""        # how the base is written in the declaration
     sub_src: str | None = None
     sup_src: str | None = None
+    primes: int = 0           # fixed prime count, part of the name (x', x'')
 
     @property
     def is_run(self) -> bool:
@@ -435,17 +485,21 @@ class Pattern:
 
     @property
     def specificity(self) -> int:
-        return (self.sub is not None) + (self.sup is not None)
+        return (self.sub is not None) + (self.sup is not None) + bool(self.primes)
 
     def key(self):
-        return (self.base, self.sub, self.sup)
+        return (self.base, self.sub, self.sup, self.primes)
 
     def lhs(self, indices) -> str:
         """The symbol as a formula's left-hand side, indices included: T_{a,j}, V_{i,t}."""
         sub = ",".join([s for s in [self.sub_src] if s] + list(indices))
         out = self.base_src
+        if self.primes and not self.sup_src:
+            out += "'" * self.primes
         if sub:
             out += "_{" + sub + "}"
+        if self.primes and self.sup_src:
+            out += "'" * self.primes
         if self.sup_src:
             out += "^{" + self.sup_src + "}"
         return out
@@ -476,12 +530,19 @@ def make_pattern(sym_id: str, tex: str, arity: dict | None = None) -> Pattern:
             "sub/superscript")
     sub = sup = None
     sub_src = sup_src = None
+    primes = 0
     for marker, _, node in scripts:
         if marker == "_" and sub is None:
             sub, sub_src = split_items(canon(node)), _script_src(node)
+        elif marker == "'":
+            primes += 1
         elif marker == "^" and sup is None:
-            sup, sup_src = split_items(canon(node)), _script_src(node)
-    return Pattern(sym_id, base, sub, sup, base_src, sub_src, sup_src)
+            c = canon(node)
+            if _PRIMES.match(c):
+                primes += c.count("\\prime")
+            else:
+                sup, sup_src = split_items(c), _script_src(node)
+    return Pattern(sym_id, base, sub, sup, base_src, sub_src, sup_src, primes)
 
 
 def _script_src(node) -> str:
@@ -519,15 +580,37 @@ class ScanResult:
 class _State:
     def __init__(self):
         self.occ, self.unknown, self.warnings = [], [], []
-        self.before_eq = True        # top-level position is left of '=' on this line
+        self.before_eq = True        # top-level position is before '=' on this clause
         self.depth = 0               # parenthesis depth at top level
         self.bound = 0               # inside the limits of \sum, \max, ...
+        self.env_stack = []          # active \begin{...} environments at top level
+        self.pending_lhs = []        # candidates confirmed only when '=' follows in this clause
+        self.after_not = False       # previous non-ws token was \not (for \not=)
 
 
-_EQ_SEPARATORS = {"\\\\", "\\qquad", "\\quad", "\\cr", "\\newline"}
+_EQ_SEPARATORS = {"\\\\", "\\qquad", "\\quad", "\\cr", "\\newline", "\\implies", "\\iff",
+                  "\\Rightarrow", "\\Leftrightarrow"}
 _RELATIONS = {"\\coloneqq", "\\equiv", "\\triangleq", "\\eqqcolon", "\\approx", "\\coloneq"}
+_NONDEF_RELATIONS = {"<", ">", "\\le", "\\leq", "\\ge", "\\geq", "\\ne", "\\neq", "\\lt", "\\gt",
+                     "\\ll", "\\gg", "\\in", "\\notin", "\\subset", "\\subseteq", "\\supset",
+                     "\\supseteq", "\\sim", "\\simeq", "\\cong", "\\propto", "\\to", "\\rightarrow",
+                     "\\mapsto", "\\mid"}
+_EQ_ENVS = frozenset({"equation", "equation*", "align", "align*", "aligned", "alignat", "alignat*",
+                      "alignedat", "gather", "gather*", "gathered", "split", "multline", "multline*",
+                      "eqnarray", "eqnarray*"})
 _OPEN = {"(", "[", "\\{", "\\langle", "\\lbrace", "\\lbrack", "\\lvert", "\\lVert"}
 _CLOSE = {")", "]", "\\}", "\\rangle", "\\rbrace", "\\rbrack", "\\rvert", "\\rVert"}
+
+
+def _at_eq_level(st: _State) -> bool:
+    return all(e in _EQ_ENVS for e in st.env_stack)
+
+
+def _confirm_lhs(st: _State):
+    for o in st.pending_lhs:
+        o.lhs = True
+    st.pending_lhs.clear()
+    st.before_eq = False
 
 
 def wrap(sym_id: str, body: str) -> str:
@@ -554,24 +637,24 @@ class Matcher:
         cands = self.by_base.get(base)
         if not cands:
             return None
-        sub = sup = None
-        for marker, _, node in scripts:
-            if marker == "_" and sub is None:
-                sub = split_items(canon(node))
-            elif marker == "^" and sup is None:
-                sup = split_items(canon(node))
+        sub, sup, primes = _extract_scripts(scripts)
         best = None
         for p in cands:
             if p.sub is not None and (not allow_fixed or sub is None or sub[:len(p.sub)] != p.sub):
                 continue
             if p.sup is not None and (not allow_fixed or sup is None or sup[:len(p.sup)] != p.sup):
                 continue
+            if p.primes and (not allow_fixed or primes != p.primes):
+                continue
             if best is None or p.specificity > best.specificity:
                 best = p
         return best
 
     def _record(self, st, pat, index, top):
-        st.occ.append(Occurrence(pat.sym_id, index, bool(top and st.before_eq), st.bound > 0))
+        occ = Occurrence(pat.sym_id, index, False, st.bound > 0)
+        st.occ.append(occ)
+        if top and st.before_eq and st.depth == 0 and _at_eq_level(st):
+            st.pending_lhs.append(occ)
 
     # -- emission
 
@@ -580,6 +663,8 @@ class Matcher:
         while i < n:
             it = items[i]
             if isinstance(it, Leaf) and it.kind == "letter":
+                if top:
+                    st.after_not = False
                 j = i + 1
                 while (j < n and not items[j - 1].scripts and isinstance(items[j], Leaf)
                        and items[j].kind in ("letter", "digit")):
@@ -595,7 +680,26 @@ class Matcher:
 
     @staticmethod
     def _track_eq(it, st):
-        """Follow '=' and line separators at top level, so a symbol left of '=' counts as defined."""
+        """Follow '=' and clause separators at top level, confirming LHS symbols only when '=' follows."""
+        if isinstance(it, Leaf) and it.kind == "ws":
+            return
+        was_not = st.after_not
+        st.after_not = isinstance(it, Cmd) and it.name == "\\not"
+        if isinstance(it, Cmd):
+            w = it.word
+            if w == "begin":
+                env = it.arg(0).content.strip() if it.arg(0) is not None else ""
+                st.env_stack.append(env)
+                if _at_eq_level(st):
+                    st.pending_lhs.clear()
+                    st.before_eq, st.depth = True, 0
+                return
+            if w == "end":
+                if st.env_stack:
+                    st.env_stack.pop()
+                return
+        if not _at_eq_level(st):
+            return
         if isinstance(it, Leaf):
             t = it.text
             if t in _OPEN:
@@ -603,12 +707,21 @@ class Matcher:
             elif t in _CLOSE:
                 st.depth = max(0, st.depth - 1)
             elif t == "\\\\":
+                st.pending_lhs.clear()
                 st.before_eq, st.depth = True, 0
             elif st.depth == 0:
                 if t == "=":
-                    st.before_eq = False
+                    if was_not:
+                        st.pending_lhs.clear()
+                        st.before_eq = False
+                    else:
+                        _confirm_lhs(st)
                 elif t == ",":
+                    st.pending_lhs.clear()
                     st.before_eq = True
+                elif t in _NONDEF_RELATIONS:
+                    st.pending_lhs.clear()
+                    st.before_eq = False
         elif isinstance(it, Cmd):
             w = it.word
             if w == "left":
@@ -618,10 +731,17 @@ class Matcher:
             elif ARGSPEC.get(w) == "d":
                 d = it.parts[0][2].text if it.parts else ""
                 st.depth += 1 if d in _OPEN else -1 if (d in _CLOSE and st.depth) else 0
+            elif it.name == "\\\\":
+                st.pending_lhs.clear()
+                st.before_eq, st.depth = True, 0
             elif st.depth == 0:
                 if it.name in _EQ_SEPARATORS:
+                    st.pending_lhs.clear()
                     st.before_eq = True
                 elif it.name in _RELATIONS:
+                    _confirm_lhs(st)
+                elif it.name in _NONDEF_RELATIONS:
+                    st.pending_lhs.clear()
                     st.before_eq = False
 
     def _run(self, leaves, st, index, top):
@@ -707,10 +827,16 @@ class Matcher:
                     + self._scripts(it.scripts, st, None, index, False))
         word = it.word
         if _letterlike(it):
+            big = word in BIG_OPS or it.name.lstrip("\\") in BIG_OPS
             pat = self._match(canon_base(it), it.scripts)
             if pat:
                 self._record(st, pat, index, top)
-                return wrap(pat.sym_id, src_base(it) + self._scripts(it.scripts, st, pat, index, True))
+                st.bound += big
+                try:
+                    tail = self._scripts(it.scripts, st, pat, index, not big)
+                finally:
+                    st.bound -= big
+                return wrap(pat.sym_id, src_base(it) + tail)
             if word in GREEK:
                 st.unknown.append((it.name, index or st.bound > 0))
             if word in ACCENTS:
@@ -719,7 +845,12 @@ class Matcher:
                 inner = it.name + "".join(ws + (self._arg(n, st, index) if role == "m" else src(n))
                                           for role, ws, n in it.parts)
                 return inner + self._scripts(it.scripts, st, None, index, True)
-            return src_base(it) + self._scripts(it.scripts, st, None, index, True)
+            st.bound += big
+            try:
+                tail = self._scripts(it.scripts, st, None, index, not big)
+            finally:
+                st.bound -= big
+            return src_base(it) + tail
         out = [it.name]
         for role, ws, node in it.parts:
             if role == "m":

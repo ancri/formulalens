@@ -50,7 +50,12 @@
     }
     return out.replace(/^\\displaystyle\s*/, "");
   }
-  function plain(html) { var d = document.createElement("div"); d.innerHTML = html; return d.textContent; }
+  function plain(html) {
+    var d = document.createElement("div");
+    d.innerHTML = html;
+    each(d.querySelectorAll(".fl-math"), function (el) { el.textContent = source(el); });
+    return d.textContent;
+  }
 
   // ---------------------------------------------------------------- math
 
@@ -512,7 +517,7 @@
     var tex = el.getAttribute("data-tex");
     if (tex == null) {
       var a = el.querySelector("annotation");
-      tex = a ? untex(a.textContent) : el.textContent;
+      tex = a ? untex(a.textContent) : untex(el.textContent);
     }
     return tex.trim();
   }

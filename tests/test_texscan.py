@@ -16,6 +16,8 @@ def ids(m, tex):
     r"\frac{a}{b}", r"x_{i,t}^2", r"\hat\beta_{i}", r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
     r"\left( x \right)", r"\sqrt[3]{x}", r"\text{if } x > 0", r"\kern3mu x", r"%comment" "\n" "x",
     r"\begin{array}{cc} a & b \end{array}", r"x'' + y'", r"{}_{i}x", r"\mathrm{Var}(a)",
+    r"\begin{aligned} a &= b \\[4pt] c &= d \end{aligned}", r"\smash[t]{x}", r"\hspace*{1em} x",
+    r"\rule[1pt]{1em}{2pt}", r"x = y \tag*{eq}", r"\operatorname*{arg\,max}_{x} f(x)",
 ])
 def test_parse_round_trips(tex):
     assert "".join(src(n) for n in parse(tex)) == tex
@@ -137,3 +139,49 @@ def test_bound_variables_are_not_flagged_but_limits_are_inputs():
     res = m.scan(r"\sum_{k=1}^{20} r_{t-k} + \sum_{t=N-5}^{N-1} r_t")
     assert all(in_index for _, in_index in res.unknown)          # k, t: only notes
     assert [(o.sym_id, o.in_index) for o in res.occurrences if o.sym_id == "N"] == [("N", False), ("N", False)]
+
+
+def test_non_math_katex_options_and_operatorname_star_are_not_scanned():
+    m = matcher(("a", "a"), ("b", "b"), ("e", "e"), ("m", "m"), ("p", "p"), ("t", "t"), ("x", "x"))
+    r = m.scan(r"\begin{aligned} a &= b \\[4pt] x &= \smash[t]{b} + \hspace*{1em} a + \rule[1pt]{1em}{2pt} \tag*{eq} \end{aligned}")
+    assert r"\\[4pt]" in r.tex
+    assert r"\smash[t]{\htmlData{fl=b}{b}}" in r.tex
+    assert r"\hspace*{1em}" in r.tex
+    assert r"\rule[1pt]{1em}{2pt}" in r.tex
+    assert r"\tag*{eq}" in r.tex
+    assert not r.unknown and not r.warnings
+    r2 = m.scan(r"\operatorname*{arg\,max}_{k} a_k + \operatorname*{argmax}_{t} (b + t)")
+    assert r"\operatorname*{arg\,max}_{k}" in r2.tex
+    assert r"\operatorname*{argmax}_{\htmlData{fl=t}{t}}" in r2.tex
+    assert not r2.warnings
+    assert r2.unknown == [("k", True), ("k", True)]              # k in limit and subscript -> index-only notes
+    assert [(o.sym_id, o.bound) for o in r2.occurrences if o.sym_id == "t"] == [("t", True), ("t", False)]
+
+
+def test_lhs_requires_equals_and_ignores_cases_matrices_and_continuations():
+    m = matcher(("f", "f"), ("x", "x"), ("a", "a"), ("b", "b"), ("c", "c"), ("d", "d"), ("A", "A"), ("y", "y"))
+    assert [o.sym_id for o in m.scan(r"a").occurrences if o.lhs] == []
+    assert [o.sym_id for o in m.scan(r"a + b > c").occurrences if o.lhs] == []
+    assert [o.sym_id for o in m.scan(r"a \not= b").occurrences if o.lhs] == []
+    assert [o.sym_id for o in m.scan(r"y = 1, \dots, a").occurrences if o.lhs] == ["y"]
+    assert [o.sym_id for o in m.scan(r"f(x) = \begin{cases} a & x = 1 \\ b & x = 2 \end{cases}").occurrences if o.lhs] == ["f"]
+    assert [o.sym_id for o in m.scan(r"A = \begin{pmatrix} a & b \\ c & d \end{pmatrix}").occurrences if o.lhs] == ["A"]
+    assert [o.sym_id for o in m.scan(r"\begin{aligned} y &= a + b \\ &\quad + c + d \end{aligned}").occurrences if o.lhs] == ["y"]
+    assert [o.sym_id for o in m.scan(r"a > 0 \implies y = b").occurrences if o.lhs] == ["y"]
+
+
+def test_primed_symbols_are_distinct_and_match_both_spellings():
+    m = matcher(("x", "x"), ("xp", "x'"), ("xpp", "x''"), ("hxp", r"\hat x'"), ("i", "i"))
+    assert ids(m, r"x + x' + x'' + x^\prime + x^{\prime\prime} + x'_i + x_i' + \hat x'_i") == [
+        ("x", False), ("xp", False), ("xpp", False), ("xp", False), ("xpp", False),
+        ("xp", False), ("i", True), ("xp", False), ("i", True), ("hxp", False), ("i", True)]
+    assert make_pattern("xp", "x'").lhs(["i", "t"]) == "x'_{i,t}"
+    assert make_pattern("xp", r"x^\prime").key() == make_pattern("xp", "x'").key()
+    assert make_pattern("xpp", "x'^{+}").lhs(["i"]) == "x_{i}'^{+}"
+    # when only x' is declared, bare x does not match it
+    m_only = matcher(("xp", "x'"))
+    r = m_only.scan("x + x'")
+    assert r.ids == ["xp"] and ("x", False) in r.unknown
+    # when only x is declared, x' still falls back to x (as with n' in sums)
+    m_bare = matcher(("x", "x"))
+    assert m_bare.scan("x'").ids == ["x"]

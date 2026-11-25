@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 from formulalens.build import Builder
+from formulalens.cli import katex_errors
 from formulalens.notation import looks_like_prose, make_id, parse_macros, parse_notation
 
 
@@ -200,3 +201,101 @@ def test_examples_build_without_errors_or_warnings():
     for path in sorted((Path(__file__).resolve().parent.parent / "examples").glob("*.md")):
         res = Builder(path.read_text(encoding="utf-8"), path).build()
         assert not [d for d in res.diags if d.level in ("error", "warning")], (path.name, res.diags)
+        ke = katex_errors(res, res.macros)
+        if ke is not None:
+            assert not ke, (path.name, ke)
+
+
+def test_where_links_distinguish_definitions_from_mentions_and_inequalities():
+    al = Path(__file__).resolve().parent.parent / "examples" / "avellaneda_lee.md"
+    res = Builder(al.read_text(encoding="utf-8"), al).build()
+    syms = payload(res)["symbols"]
+    # beta is never defined by '=', so its where link points to §2 (first used), not a §3 table mention
+    assert syms["beta"]["where"]["kind"] == "first used" and syms["beta"]["where"]["label"] == "§2"
+    # kappa is defined in eq. (21) (\kappa_i = -252 \log b_i), not eq. (12) (\kappa_i > 0)
+    kappa_mid = syms["kappa"]["where"]["href"].lstrip("#")
+    m = re.search(rf'id="{kappa_mid}"[^>]*data-tex="([^"]*)"', res.html)
+    assert syms["kappa"]["where"]["kind"] == "defined" and m and r"\kappa_i = -252" in m.group(1)
+    # bare mentions and comma-list endpoints are 'first used', not 'defined'
+    for sid in ("N", "M", "J", "S", "bar_s_bc", "bar_s_sc"):
+        assert syms[sid]["where"]["kind"] == "first used", (sid, syms[sid]["where"])
+
+
+def test_katex_check_catches_inline_display_only_and_field_errors():
+    text = (
+        "---\n"
+        "title: Broken $\\badtitle$ title\n"
+        "---\n\n"
+        "Inline $\\begin{align} x &= 1 \\end{align}$ and $x = 1 \\tag{1}$.\n\n"
+        "```notation\n"
+        "x: bad meaning $\\badmeaning$\n"
+        "    = \\begin{align} y &= 1 \\end{align}\n"
+        "    note: bad note $\\badnote$\n"
+        "    data: bad data $\\baddata$\n"
+        "z: prose\n"
+        "    = prose with $\\badprose$ and $log(y)$\n"
+        "y: raw input\n"
+        "    data: measurements\n"
+        "```\n"
+    )
+    res = build(text)
+    # notation-field texscan warnings carry the entry's line number, not line 0
+    log_diags = [d for d in res.diags if "'log' in math" in d.msg]
+    assert len(log_diags) == 1 and log_diags[0].line > 0
+    ke = katex_errors(res, res.macros)
+    if ke is not None:
+        msgs = [(d.line, d.msg) for d in ke]
+        assert any(ln == 1 and "\\badtitle" in m for ln, m in msgs), msgs
+        assert any(ln == 5 and "display mode" in m for ln, m in msgs), msgs
+        assert any(ln == 5 and "\\tag" in m for ln, m in msgs), msgs
+        assert any(ln == 8 and "display mode" in m for ln, m in msgs), msgs
+        assert any(ln == 8 and "\\badmeaning" in m for ln, m in msgs), msgs
+        assert any(ln == 8 and "\\badnote" in m for ln, m in msgs), msgs
+        assert any(ln == 8 and "\\baddata" in m for ln, m in msgs), msgs
+        assert any(ln == 12 and "\\badprose" in m for ln, m in msgs), msgs
+
+
+def test_non_math_katex_options_build_cleanly_under_katex():
+    text = (
+        "$$\n"
+        "\\begin{aligned}\n"
+        "x &= a \\\\[4pt]\n"
+        "y &= \\smash[t]{b} + \\operatorname*{arg\\,max}_{t} (a + t) + \\hspace*{1em} a + \\rule[1pt]{1em}{2pt} \\tag*{eq}\n"
+        "\\end{aligned}\n"
+        "$$\n\n"
+        "```notation\n"
+        "index t: time\n"
+        "a: first\n"
+        "    data: raw\n"
+        "b: second\n"
+        "    data: raw\n"
+        "x: lhs 1\n"
+        "y: lhs 2\n"
+        "```\n"
+    )
+    res = build(text)
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    ke = katex_errors(res, res.macros)
+    if ke is not None:
+        assert not ke, ke
+
+
+def test_primed_symbols_build_and_link_distinctly():
+    text = (
+        "Compare $x$, $x'$ and $x'_i$.\n\n"
+        "```notation\n"
+        "index i: item\n"
+        "x[i]: original\n"
+        "    data: raw\n"
+        "x'[i]: transformed\n"
+        "    = x_i + 1\n"
+        "```\n"
+    )
+    res = build(text)
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    syms = payload(res)["symbols"]
+    assert syms["x_prime"]["lhs"] == "x'_{i}"
+    assert syms["x_prime"]["deps"] == ["x"]
+    ke = katex_errors(res, res.macros)
+    if ke is not None:
+        assert not ke, ke

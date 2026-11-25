@@ -41,7 +41,7 @@ class Result:
     html: str
     diags: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
-    formulas: list = field(default_factory=list)     # (line, tex) for an external KaTeX check
+    formulas: list = field(default_factory=list)     # (line, tex, display) for an external KaTeX check
     macros: dict = field(default_factory=dict)
 
     @property
@@ -265,8 +265,8 @@ class Builder:
                     full = k > 0 and s.id in self.matcher.scan(s.formula[:k]).ids
                     info["def"] = res.tex if full else "%s = %s" % (lhs, res.tex)
                     info["defSrc"] = s.formula if full else "%s = %s" % (lhs, s.formula)
-                    self.formulas.append((s.line, info["def"]))
-            self.formulas.append((s.line, lhs))
+                    self.formulas.append((s.line, info["def"], False))
+            self.formulas.append((s.line, lhs, False))
             for kind in ("formula", "meaning", "note", "data"):
                 text = getattr(s, kind)
                 if text and (kind != "formula" or s.formula_is_prose):
@@ -305,16 +305,18 @@ class Builder:
         return res
 
     def _math(self, tex, display, line, label=None):
+        if not line and self.ctx:
+            line = self.ctx[1].line if self.ctx[0] == "field" else 1
         res = self._scan(tex, line)
         out = res.tex + ("\\tag{%s}" % label if label else "")
         cls = "fl-math fl-display" if display else "fl-math"
         attrs = ""
+        self.formulas.append((line, out, bool(display)))
         if self.ctx is None:
             self.math_n += 1
             mid = "fl-m%d" % self.math_n
             attrs = ' id="%s"' % mid
             self.math_section[mid] = (self.section[1], self.section[2])
-            self.formulas.append((line, out))
             # 'x = 0.5' inline reports a value; only display math or a formula defines
             value_report = not display and re.fullmatch(r"[^=]*=\s*[-+]?\s*[\d.,]+\s*(\\%)?\s*", tex)
             self._note_doc(res, mid, line, "display" if display else ("" if value_report else "inline"))

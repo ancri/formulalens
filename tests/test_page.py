@@ -215,6 +215,15 @@ def test_untex_removes_only_the_links(page):
     assert out == "x_{i,t} = \\frac{a}{\\{b\\}}"
 
 
+def test_index_tooltips_in_cards_have_no_raw_htmldata(page):
+    page.evaluate("formulalens.pin('R')")
+    titles = page.locator('#fl-aside .fl-card[data-card="R"] [data-fl="i"], '
+                          '#fl-aside .fl-card[data-card="R"] [data-fl="k"]').evaluate_all(
+        "els => els.map(e => e.title)")
+    assert titles and all(t and "htmlData" not in t for t in titles), titles
+    page.keyboard.press("Escape")
+
+
 def _wheel_over(page, selector, dy=400):
     box = page.locator(selector).first.bounding_box()
     page.mouse.move(box["x"] + box["width"] / 2, box["y"] + min(box["height"] / 2, 300))
