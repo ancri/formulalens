@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="formulalens @@VERSION@@">
+<title>@@TITLE@@</title>
+<script>document.documentElement.className += " fl-loading";</script>
+@@KATEX_CSS@@
+<style>
+@@CSS@@
+</style>
+</head>
+<body>
+<div class="fl-page">
+<main class="fl-doc">
+@@HEADER@@
+@@BODY@@
+</main>
+<aside class="fl-aside" id="fl-aside" aria-label="Definitions of symbols">
+<p class="fl-hint">Hover any symbol in a formula to see how it is defined, down to the data.
+Click it to keep its card here, click again to close it. In a card, click a symbol to fold or
+unfold its own definition. Esc closes every card.</p>
+</aside>
+</div>
+<div class="fl-preview" id="fl-preview" hidden></div>
+<script type="application/json" id="fl-data">@@DATA@@</script>
+@@KATEX_JS@@
+<script>
+@@JS@@
+</script>
+</body>
+</html>

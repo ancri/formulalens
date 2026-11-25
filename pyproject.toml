@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "formulalens"
+version = "0.1.0"
+description = "Markdown + LaTeX reports in which every symbol of every formula shows its definition, back to the data, on hover."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "src/formulalens/vendor/katex/LICENSE"]
+dependencies = ["markdown-it-py>=3", "mdit-py-plugins>=0.4", "PyYAML>=5"]
+
+[project.optional-dependencies]
+dev = ["pytest", "playwright"]
+
+[project.scripts]
+formulalens = "formulalens.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+formulalens = ["assets/*", "vendor/katex/*", "vendor/katex/fonts/*", "guide.md", "katex_check.js"]

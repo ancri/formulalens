@@ -1,0 +1,497 @@
+"""Markdown with LaTeX math and a notation block -> one self-contained HTML page."""
+
+from __future__ import annotations
+
+import base64
+import html
+import json
+import mimetypes
+import re
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+
+import yaml
+from markdown_it import MarkdownIt
+from mdit_py_plugins.attrs import attrs_plugin
+from mdit_py_plugins.dollarmath import dollarmath_plugin
+from mdit_py_plugins.footnote import footnote_plugin
+from mdit_py_plugins.front_matter import front_matter_plugin
+
+from . import __version__
+from .notation import Diag, finalize, parse_macros, parse_notation
+from .texscan import Matcher, first_top_level_eq
+
+KATEX_VERSION = "0.19.1"
+KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@%s/dist" % KATEX_VERSION
+
+# a short name with a sub/superscript (x_t, GDP_t, T_a, R^2) or a math command, in prose
+_LOOSE_MATH = re.compile(
+    r"(?<![\w\\])[A-Za-z]{1,4}[_^](?:\{[^{}\s]*\}|[A-Za-z0-9+\-])(?![\w{])"
+    r"|\\(?:frac|sum|prod|hat|bar|tilde|sqrt|alpha|beta|gamma|delta|epsilon|varepsilon|theta|kappa"
+    r"|lambda|mu|sigma|rho|tau|pi|phi|omega|le|ge|cdot|times|mathrm|mathbb)\b")
+
+
+@dataclass
+class Result:
+    html: str
+    diags: list = field(default_factory=list)
+    stats: dict = field(default_factory=dict)
+    formulas: list = field(default_factory=list)     # (line, tex) for an external KaTeX check
+    macros: dict = field(default_factory=dict)
+
+    @property
+    def errors(self):
+        return [d for d in self.diags if d.level == "error"]
+
+
+def _asset(name: str) -> str:
+    return resources.files("formulalens").joinpath(name).read_text(encoding="utf-8")
+
+
+def _asset_bytes(name: str) -> bytes:
+    return resources.files("formulalens").joinpath(name).read_bytes()
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^\w\s-]", "", text.lower()).strip()
+    return re.sub(r"[\s_-]+", "-", s) or "section"
+
+
+def _dashes(state):
+    """'--' and '---' in prose become en and em dashes (markdown-it's replacements rule would
+    also turn '(c)' into a copyright sign, which enumerations in reports do not want)."""
+    for tok in state.tokens:
+        if tok.type != "inline" or not tok.children:
+            continue
+        for c in tok.children:
+            if c.type == "text" and "--" in c.content:
+                c.content = c.content.replace("---", "—").replace("--", "–")
+
+
+class Builder:
+    def __init__(self, text: str, path: str | Path | None = None, *, cdn: bool = False,
+                 embed_images: bool = True):
+        self.text = text
+        self.path = Path(path) if path else None
+        self.base_dir = self.path.parent if self.path else Path.cwd()
+        self.cdn, self.embed_images = cdn, embed_images
+        self.diags: list[Diag] = []
+        self.symbols, self.by_id = [], {}
+        self.macros, self.arity = {}, {}
+        self.matcher = Matcher([])
+        self.meta = {}
+        self.math_n = 0
+        self.section = ("", "", "")             # (id, label, title)
+        self.ctx = None                          # None = document; else ('field', sym, kind) / ('glossary',)
+        self.first, self.defined, self.sections = {}, {}, {}
+        self.defined_inline = {}
+        self.math_section = {}                   # math id -> (section label, title)
+        self.used_in_doc = set()
+        self.doc_unknown = {}                    # ident -> [count, first line, index only]
+        self.heading_ids = set()
+        self.formulas = []
+        self.sym_html = {}
+        self.n_links = 0
+        self.uses, self.plain_uses = {}, {}      # symbol -> occurrences; outside subscripts and limits
+
+    # ------------------------------------------------------------------ pipeline
+
+    def build(self) -> Result:
+        md = self._md()
+        env = {}
+        tokens = md.parse(self.text, env)
+        self._annotate_lines(tokens)
+        self._front_matter(tokens)
+        self._collect_blocks(tokens)
+        self._prepare_symbols(md, env)
+        body = md.renderer.render(tokens, md.options, env)
+        self._lint_text(tokens)
+        self._lint()
+        page = self._page(body)
+        stats = {"symbols": len(self.symbols), "formulas": self.math_n, "links": self.n_links}
+        return Result(page, self.diags, stats, self.formulas, self.macros)
+
+    def _md(self):
+        md = (MarkdownIt("commonmark", {"html": True, "typographer": True})
+              .enable(["table", "strikethrough", "smartquotes"])
+              .use(front_matter_plugin)
+              .use(dollarmath_plugin, allow_labels=True, allow_space=False, allow_digits=False,
+                   double_inline=True)
+              .use(footnote_plugin)
+              .use(attrs_plugin))
+        md.core.ruler.push("fl_dashes", _dashes)
+        self._default_fence = md.renderer.rules["fence"]
+        for name, fn in [("math_inline", self._r_math_inline), ("math_inline_double", self._r_math_double),
+                         ("math_block", self._r_math_block), ("math_block_label", self._r_math_block),
+                         ("fence", self._r_fence), ("image", self._r_image),
+                         ("heading_open", self._r_heading_open), ("front_matter", lambda *a: "")]:
+            md.add_render_rule(name, fn)
+        return md
+
+    @staticmethod
+    def _annotate_lines(tokens):
+        for tok in tokens:
+            line = tok.map[0] + 1 if tok.map else 0
+            tok.meta["line"] = line
+            for c in tok.children or []:
+                c.meta["line"] = line
+
+    def _front_matter(self, tokens):
+        for tok in tokens:
+            if tok.type == "front_matter":
+                try:
+                    meta = yaml.safe_load(tok.content) or {}
+                    self.meta = meta if isinstance(meta, dict) else {}
+                except yaml.YAMLError as e:
+                    self.diags.append(Diag("error", 1, "front matter is not valid YAML: %s" % e))
+                break
+        macros = self.meta.get("macros") or {}
+        if isinstance(macros, dict):
+            for k, v in macros.items():
+                name = str(k).lstrip("\\")
+                self.macros["\\" + name] = str(v)
+                self.arity[name] = max([int(d) for d in re.findall(r"#(\d)", str(v))] or [0])
+
+    def _collect_blocks(self, tokens):
+        blocks = []
+        for tok in tokens:
+            if tok.type != "fence":
+                continue
+            info = tok.info.split()
+            lang = info[0] if info else ""
+            line0 = tok.meta["line"] + 1
+            if lang == "macros":
+                m, a, d = parse_macros(tok.content, line0)
+                self.macros.update(m)
+                self.arity.update(a)
+                self.diags += d
+            elif lang == "notation":
+                blocks.append((tok, line0))
+        for tok, line0 in blocks:
+            syms, d = parse_notation(tok.content, line0, self.arity)
+            self.symbols += syms
+            self.diags += d
+        self.diags += finalize(self.symbols, self.arity)
+        self.symbols = [s for s in self.symbols if s.pattern is not None]
+        self.by_id = {s.id: s for s in self.symbols}
+        self.matcher = Matcher([s.pattern for s in self.symbols], self.arity)
+
+    # ------------------------------------------------------------------ symbols
+
+    @staticmethod
+    def _field_env(env):
+        """The document's env without its footnotes. markdown-it's footnote rule appends the
+        footnote list to every render that sees it, so each symbol field would end with it."""
+        return {k: v for k, v in env.items() if k != "footnotes"}
+
+    def _prepare_symbols(self, md, env):
+        for s in self.symbols:
+            lhs = s.pattern.lhs(s.indices)
+            info = {"lhs": lhs, "index": s.is_index, "deps": [], "def": None, "defSrc": None, "defHtml": None,
+                    "meaning": "", "note": "", "data": "", "group": s.group or ""}
+            self._deps = []
+            if s.formula is not None:
+                self.ctx = ("field", s, "formula")
+                if s.formula_is_prose:
+                    info["defHtml"] = md.renderInline(s.formula, self._field_env(env))
+                else:
+                    res = self._scan(s.formula, s.line)
+                    k = first_top_level_eq(s.formula)
+                    full = k > 0 and s.id in self.matcher.scan(s.formula[:k]).ids
+                    info["def"] = res.tex if full else "%s = %s" % (lhs, res.tex)
+                    info["defSrc"] = s.formula if full else "%s = %s" % (lhs, s.formula)
+                    self.formulas.append((s.line, info["def"]))
+            self.formulas.append((s.line, lhs))
+            for kind in ("formula", "meaning", "note", "data"):
+                text = getattr(s, kind)
+                if text and (kind != "formula" or s.formula_is_prose):
+                    self._loose_math(text, s.line, "the entry for %s" % s.tex)
+            for kind in ("meaning", "note", "data"):
+                text = getattr(s, kind)
+                if text:
+                    self.ctx = ("field", s, kind)
+                    info[kind] = md.renderInline(text, self._field_env(env))
+            self.ctx = None
+            info["deps"] = list(dict.fromkeys(self._deps))
+            self.sym_html[s.id] = info
+
+    # ------------------------------------------------------------------ math
+
+    def _scan(self, tex, line):
+        res = self.matcher.scan(tex)
+        ctx = self.ctx
+        if not (ctx and ctx[0] == "glossary"):
+            for o in res.occurrences:
+                self.uses[o.sym_id] = self.uses.get(o.sym_id, 0) + 1
+                if not (o.in_index or o.bound):
+                    self.plain_uses[o.sym_id] = self.plain_uses.get(o.sym_id, 0) + 1
+        for w in res.warnings:
+            self.diags.append(Diag("warning", line, w))
+        if ctx and ctx[0] == "field":
+            sym, kind = ctx[1], ctx[2]
+            for o in res.occurrences:
+                if kind == "formula" and not o.in_index and o.sym_id != sym.id \
+                        and not self.by_id[o.sym_id].is_index:
+                    self._deps.append(o.sym_id)
+            for ident, in_index in res.unknown:
+                if not in_index:
+                    self.diags.append(Diag("warning", line, "in the entry for %s: '%s' is not a "
+                                           "declared symbol" % (sym.tex, ident)))
+        return res
+
+    def _math(self, tex, display, line, label=None):
+        res = self._scan(tex, line)
+        out = res.tex + ("\\tag{%s}" % label if label else "")
+        cls = "fl-math fl-display" if display else "fl-math"
+        attrs = ""
+        if self.ctx is None:
+            self.math_n += 1
+            mid = "fl-m%d" % self.math_n
+            attrs = ' id="%s"' % mid
+            self.math_section[mid] = (self.section[1], self.section[2])
+            self.formulas.append((line, out))
+            # 'x = 0.5' inline reports a value; only display math or a formula defines
+            value_report = not display and re.fullmatch(r"[^=]*=\s*[-+]?\s*[\d.,]+\s*(\\%)?\s*", tex)
+            self._note_doc(res, mid, line, "display" if display else ("" if value_report else "inline"))
+        self.n_links += len(res.occurrences)
+        tag = "div" if display == "block" else "span"
+        # data-tex keeps the source as written, for copy and paste (the rendered tex carries links)
+        return '<%s class="%s"%s data-tex="%s">%s</%s>' % (
+            tag, cls, attrs, html.escape(tex.strip()), html.escape(out, quote=False), tag)
+
+    def _note_doc(self, res, mid, line, defines):
+        sec_id, label, title = self.section
+        for o in res.occurrences:
+            sid = o.sym_id
+            self.used_in_doc.add(sid)
+            self.first.setdefault(sid, mid)
+            if o.lhs and defines == "display":
+                self.defined.setdefault(sid, mid)
+            elif o.lhs and defines == "inline":
+                self.defined_inline.setdefault(sid, mid)
+            secs = self.sections.setdefault(sid, [])
+            if not secs or secs[-1][0] != sec_id:
+                secs.append((sec_id, label, mid, title))
+        for ident, in_index in res.unknown:
+            u = self.doc_unknown.setdefault(ident, [0, line, True])
+            u[0] += 1
+            u[2] = u[2] and in_index
+
+    def _r_math_inline(self, tokens, idx, options, env):
+        return self._math(tokens[idx].content, False, tokens[idx].meta.get("line", 0))
+
+    def _r_math_double(self, tokens, idx, options, env):
+        return self._math(tokens[idx].content, True, tokens[idx].meta.get("line", 0))
+
+    def _r_math_block(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        label = tok.info.strip() if tok.type == "math_block_label" else None
+        return self._math(tok.content, "block", tok.meta.get("line", 0), label) + "\n"
+
+    # ------------------------------------------------------------------ other blocks
+
+    def _r_heading_open(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        title = ""
+        if inline is not None and inline.children:
+            title = "".join(c.content for c in inline.children if c.type in ("text", "code_inline"))
+        elif inline is not None:
+            title = inline.content
+        title = title.strip()
+        hid = tok.attrGet("id") or _slug(title)
+        base, k = hid, 2
+        while hid in self.heading_ids:
+            hid = "%s-%d" % (base, k)
+            k += 1
+        self.heading_ids.add(hid)
+        m = re.match(r"(?:Section\s+)?(\d+(?:\.\d+)*)\.?\s", title)
+        label = "§" + m.group(1) if m else (title if len(title) <= 22 else title[:20].rstrip() + "…")
+        if tok.tag in ("h1", "h2", "h3"):
+            self.section = (hid, label, title)
+        return '<%s id="%s">' % (tok.tag, html.escape(hid))
+
+    def _r_fence(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        info = tok.info.split()
+        lang = info[0] if info else ""
+        if lang == "macros":
+            return ""
+        if lang == "notation":
+            return "" if "hidden" in info[1:] else self._glossary()
+        return self._default_fence(tokens, idx, options, env)
+
+    def _glossary(self):
+        rows, group = [], None
+        for s in self.symbols:
+            info = self.sym_html[s.id]
+            if s.group != group and s.group:
+                rows.append('<tr class="fl-gl-group"><td colspan="3">%s</td></tr>' % html.escape(s.group))
+            group = s.group
+            badge = ('<span class="fl-badge fl-badge-index">index</span> ' if s.is_index else "")
+            mean = badge + info["meaning"]
+            parts = []
+            if info["def"]:
+                parts.append('<span class="fl-math" data-tex="%s">%s</span>'
+                             % (html.escape(info["defSrc"]), html.escape(info["def"], quote=False)))
+            elif info["defHtml"]:
+                parts.append('<span class="fl-gl-prose">%s</span>' % info["defHtml"])
+            if info["data"]:
+                parts.append('<span class="fl-badge">data</span> %s' % info["data"])
+            if info["note"]:
+                parts.append('<span class="fl-gl-note">%s</span>' % info["note"])
+            rows.append('<tr id="fl-sym-%s"><td class="fl-gl-sym"><span class="fl-math" data-tex="%s">%s</span></td>'
+                        '<td class="fl-gl-mean">%s</td><td class="fl-gl-def">%s</td></tr>'
+                        % (s.id, html.escape(info["lhs"]), html.escape(info["lhs"], quote=False), mean,
+                           "<br>".join(parts)))
+        return ('<table class="fl-glossary"><thead><tr><th>symbol</th><th>meaning</th>'
+                '<th>definition</th></tr></thead><tbody>%s</tbody></table>\n' % "\n".join(rows))
+
+    def _r_image(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        src_ = tok.attrGet("src") or ""
+        alt = "".join(c.content for c in (tok.children or []))
+        style = []
+        for k in ("width", "height"):
+            v = tok.attrGet(k)
+            if v:
+                style.append("%s:%s" % (k, v if not str(v).isdigit() else str(v) + "px"))
+        if self.embed_images and not re.match(r"[a-z]+:", src_):
+            p = (self.base_dir / src_).resolve()
+            if p.is_file():
+                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                src_ = "data:%s;base64,%s" % (mime, base64.b64encode(p.read_bytes()).decode())
+            else:
+                self.diags.append(Diag("warning", tok.meta.get("line", 0), "image not found: %s" % src_))
+        title = tok.attrGet("title")
+        out = '<img src="%s" alt="%s"%s%s>' % (
+            html.escape(src_), html.escape(alt), ' style="%s"' % ";".join(style) if style else "",
+            ' title="%s"' % html.escape(title) if title else "")
+        return out
+
+    # ------------------------------------------------------------------ lint
+
+    def _loose_math(self, text, line, where):
+        """'GDP_t' or '\\alpha' typed in prose, outside dollars, prints as it was typed."""
+        bare = re.sub(r"\$\$.*?\$\$|\$[^$]*\$|`[^`]*`", " ", text, flags=re.S)
+        m = _LOOSE_MATH.search(bare)
+        if m:
+            self.diags.append(Diag("warning", line, "%s: '%s' looks like math outside $...$; it prints "
+                                   "as typed and is not linked" % (where, m.group())))
+
+    def _lint_text(self, tokens):
+        for tok in tokens:
+            if tok.type == "inline":
+                text = " ".join(c.content for c in tok.children or [] if c.type == "text")
+                if text:
+                    self._loose_math(text, tok.meta.get("line", 0), "text")
+
+    def _lint(self):
+        used_by_defs = {d for i in self.sym_html.values() for d in i["deps"]}
+        for s in self.symbols:
+            if not s.is_index and self.uses.get(s.id) and not self.plain_uses.get(s.id):
+                self.diags.append(Diag("warning", s.line, "'%s' only appears in subscripts or in the limits "
+                                       "of sums, where it never counts as an input; if it is an index, "
+                                       "declare it as 'index %s: ...'" % (s.tex, s.tex)))
+        for s in self.symbols:
+            if s.id not in self.used_in_doc and s.id not in used_by_defs and not s.is_index:
+                self.diags.append(Diag("warning", s.line, "'%s' is declared but never used" % s.tex))
+        for ident, (count, line, index_only) in sorted(self.doc_unknown.items(), key=lambda kv: kv[1][1]):
+            level = "info" if index_only else "warning"
+            where = "only in subscripts, " if index_only else ""
+            self.diags.append(Diag(level, line, "'%s' appears in math (%s%d×) but is not declared"
+                                   % (ident, where, count)))
+        ends = [s for s in self.symbols if not s.is_index and not self.sym_html[s.id]["deps"]
+                and s.data is None and (s.formula is None or s.formula_is_prose)]
+        if ends:
+            self.diags.append(Diag("info", 0, "definition chains end without data: at " + ", ".join(
+                "%s (line %d)" % (s.tex, s.line) for s in ends)))
+        self._cycles()
+
+    def _cycles(self):
+        state = {}
+
+        def visit(sid, path):
+            state[sid] = 1
+            for d in self.sym_html[sid]["deps"]:
+                if state.get(d) == 1:
+                    cyc = path[path.index(d):] + [d]
+                    self.diags.append(Diag("warning", self.by_id[d].line, "definition cycle: " + " → ".join(
+                        self.by_id[x].tex for x in cyc)))
+                elif d not in state:
+                    visit(d, path + [d])
+            state[sid] = 2
+
+        for s in self.symbols:
+            if s.id not in state:
+                visit(s.id, [s.id])
+
+    # ------------------------------------------------------------------ page
+
+    def _payload(self):
+        out = {}
+        for s in self.symbols:
+            info = dict(self.sym_html[s.id])
+            mid = self.defined.get(s.id) or self.defined_inline.get(s.id) or self.first.get(s.id)
+            if mid:
+                kind = "defined" if (s.id in self.defined or s.id in self.defined_inline) else "first used"
+                label, title = self.math_section.get(mid, ("", ""))
+                info["where"] = {"href": "#" + mid, "kind": kind, "label": label, "title": title}
+            info["uses"] = [[lab, "#" + m, t] for _, lab, m, t in self.sections.get(s.id, []) if lab]
+            info["tex"] = s.tex
+            out[s.id] = info
+        return {"symbols": out, "macros": self.macros, "version": __version__}
+
+    def _katex_css(self):
+        css = _asset("vendor/katex/katex.min.css")
+
+        def font(m):
+            data = base64.b64encode(_asset_bytes("vendor/katex/fonts/%s.woff2" % m.group(1))).decode()
+            return 'src:url(data:font/woff2;base64,%s) format("woff2")' % data
+
+        return re.sub(r'src:url\(fonts/([^)]+)\.woff2\) format\("woff2"\)(?:,url\([^)]*\) format\("[a-z]+"\))*',
+                      font, css)
+
+    def _page(self, body):
+        title = str(self.meta.get("title") or "")
+        head_title = re.sub(r"<[^>]+>|\$", "", title) or (self.path.stem if self.path else "formulalens")
+        hdr = []
+        if title:
+            hdr.append('<h1 class="fl-title">%s</h1>' % self._inline(title))
+        for key in ("subtitle", "author", "date"):
+            if self.meta.get(key):
+                hdr.append('<p class="fl-%s">%s</p>' % (key, self._inline(str(self.meta[key]))))
+        header = '<header class="fl-header">%s</header>\n' % "\n".join(hdr) if hdr else ""
+        data = json.dumps(self._payload(), ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\u0021--")
+        if self.cdn:
+            katex_css = '<link rel="stylesheet" href="%s/katex.min.css">' % KATEX_CDN
+            katex_js = '<script src="%s/katex.min.js"></script>' % KATEX_CDN
+        else:
+            katex_css = "<style>%s</style>" % self._katex_css()
+            katex_js = "<script>%s</script>" % _asset("vendor/katex/katex.min.js").replace("</script", "<\\/script")
+        values = {"TITLE": html.escape(head_title), "VERSION": __version__, "KATEX_CSS": katex_css,
+                  "CSS": _asset("assets/formulalens.css"), "HEADER": header, "BODY": body, "DATA": data,
+                  "KATEX_JS": katex_js, "JS": _asset("assets/formulalens.js")}
+        # one pass over the template only: text inserted from the document is never re-scanned
+        return re.sub(r"@@([A-Z_]+)@@", lambda m: values[m.group(1)], _asset("assets/page.html"))
+
+    def _inline(self, text):
+        # front-matter strings: inline markdown with math, outside the document's bookkeeping
+        md = self._md()
+        saved = self.ctx
+        self.ctx = ("glossary",)
+        try:
+            return md.renderInline(text)
+        finally:
+            self.ctx = saved
+
+
+def build_file(path, out=None, **kw) -> tuple[Result, Path]:
+    path = Path(path)
+    res = Builder(path.read_text(encoding="utf-8"), path, **kw).build()
+    out = Path(out) if out else path.with_suffix(".html")
+    if out.resolve() == path.resolve():
+        raise ValueError("output would overwrite the source: %s" % out)
+    out.write_text(res.html, encoding="utf-8")
+    return res, out

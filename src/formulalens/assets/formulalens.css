@@ -1,0 +1,176 @@
+/* formulalens: a LaTeX-article page, with symbol cards in the right margin */
+:root {
+  --fl-text: #161616;
+  --fl-muted: #575757;
+  --fl-faint: #8b8b8b;
+  --fl-rule: #1d1d1d;
+  --fl-line: #dddcd6;
+  --fl-bg: #ffffff;
+  --fl-card: #fcfcfa;
+  --fl-link: #1d4f86;
+  --fl-accent: #c8a200;
+  --fl-main: 47rem;
+  --fl-side: 26rem;
+  --fl-gap: 2.5rem;
+  --fl-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+html { background: var(--fl-bg); -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  color: var(--fl-text);
+  font-family: KaTeX_Main, "Latin Modern Roman", "CMU Serif", "Computer Modern Serif", Georgia, serif;
+  font-size: 16.5px;
+  line-height: 1.5;
+  text-rendering: optimizeLegibility;
+}
+.fl-loading .fl-math { visibility: hidden; }
+
+.fl-page {
+  display: grid;
+  grid-template-columns: minmax(0, var(--fl-main)) var(--fl-side);
+  column-gap: var(--fl-gap);
+  justify-content: center;
+  padding: 0 1.5rem;
+}
+.fl-doc { min-width: 0; padding: 2.2rem 0 35vh; text-align: justify; hyphens: auto; -webkit-hyphens: auto; }
+
+/* title block, as \maketitle */
+.fl-header { text-align: center; margin: 1.6rem 0 2.6rem; hyphens: manual; }
+.fl-doc .fl-title { font-size: 1.72em; font-weight: normal; text-align: center; line-height: 1.25; margin: 0 0 .35rem; }
+.fl-subtitle { font-size: 1.15em; margin: 0 0 1.4rem; line-height: 1.35; }
+.fl-author, .fl-date { margin: .3rem 0; font-size: 1.08em; }
+
+/* headings, as \section* and \subsection* */
+.fl-doc h1, .fl-doc h2, .fl-doc h3, .fl-doc h4 { font-weight: bold; text-align: left; line-height: 1.25; hyphens: manual; }
+.fl-doc h1 { font-size: 1.6em; margin: 2.2rem 0 1rem; }
+.fl-doc h2 { font-size: 1.44em; margin: 2.3rem 0 .9rem; }
+.fl-doc h3 { font-size: 1.2em; margin: 1.7rem 0 .7rem; }
+.fl-doc h4 { font-size: 1em; margin: 1.3rem 0 .5rem; }
+.fl-doc p { margin: .35em 0 .65em; }
+.fl-doc ul, .fl-doc ol { padding-left: 2.2em; margin: .5em 0 .8em; }
+.fl-doc ul { list-style-type: disc; }
+.fl-doc ul ul { list-style-type: "\2013\00a0\00a0"; }
+.fl-doc li { margin: .32em 0; }
+.fl-doc li > p { margin: .2em 0; }
+.fl-doc a { color: var(--fl-link); text-decoration: none; }
+.fl-doc a:hover { text-decoration: underline; }
+.fl-doc code { font-family: KaTeX_Typewriter, ui-monospace, Menlo, Consolas, monospace; font-size: .96em; }
+.fl-doc pre { background: #f6f6f3; border: 1px solid var(--fl-line); border-radius: 3px; padding: .7em .9em;
+  overflow-x: auto; text-align: left; font-size: .86em; line-height: 1.4; }
+.fl-doc pre code { font-size: 1em; }
+.fl-doc img { display: block; max-width: 100%; height: auto; margin: 1.2em auto; }
+.fl-doc blockquote { margin: 1em 2em; color: #333; }
+.fl-doc hr { border: 0; border-top: 1px solid var(--fl-line); margin: 2em 0; }
+
+/* tables, as booktabs */
+.fl-doc table { border-collapse: collapse; margin: 1.1em auto 1.2em; font-size: .95em; text-align: left; hyphens: manual; }
+.fl-doc th, .fl-doc td { padding: .2em .75em; vertical-align: baseline; }
+.fl-doc thead th { border-top: 1.6px solid var(--fl-rule); border-bottom: .9px solid var(--fl-rule);
+  font-weight: normal; padding-top: .38em; padding-bottom: .3em; }
+.fl-doc tbody tr:first-child td { padding-top: .38em; }
+.fl-doc tbody tr:last-child td { border-bottom: 1.6px solid var(--fl-rule); padding-bottom: .38em; }
+
+/* math */
+.katex { font-size: 1.02em; }
+.katex-display { margin: .75em 0; overflow-x: auto; overflow-y: hidden; padding: .15em 0; }
+.fl-doc div.fl-math { margin: .2em 0; }
+.fl-math.fl-error { color: #b00020; font-family: ui-monospace, monospace; font-size: .9em; }
+.fl-math:target, .fl-flash { animation: fl-flash 1.8s ease-out; }
+/* a jump to an equation keeps the lines that lead up to it in view */
+.fl-math[id], .fl-glossary tr[id] { scroll-margin-top: 18vh; }
+@keyframes fl-flash { 0%, 35% { background-color: rgba(200, 162, 0, .3); } 100% { background-color: transparent; } }
+
+/* symbols inside formulas */
+.enclosing[data-fl] { cursor: pointer; border-radius: 3px; transition: background-color .08s; }
+.enclosing[data-fl].fl-pinned { background-color: var(--fl-tint); }
+.enclosing[data-fl].fl-occ { background-color: rgba(200, 162, 0, .15); }
+.enclosing[data-fl].fl-hot { background-color: rgba(200, 162, 0, .34); }
+/* KaTeX stacks rows with relative offsets, so its later layout boxes (the depth row of a
+   vlist, the svg of a square root) lie over glyphs drawn earlier; let the pointer through
+   the layout boxes so it reaches the glyph under it */
+.fl-math .vlist-t, .fl-math .vlist-r, .fl-math .vlist, .fl-math .vlist > span, .fl-math svg,
+.fl-math .hide-tail, .fl-math .svg-align, .fl-math .frac-line, .fl-math .stretchy { pointer-events: none; }
+.fl-math .vlist > span > span:not(.pstrut):not(.hide-tail):not(.svg-align):not(.frac-line):not(.stretchy) {
+  pointer-events: auto;
+}
+
+/* the margin */
+.fl-aside {
+  position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  padding: 1.1rem .1rem 2rem; text-align: left; hyphens: manual;
+}
+.fl-hint { color: var(--fl-faint); font: 12.5px/1.5 var(--fl-ui); margin: 2.4rem 0 0; max-width: 19rem; }
+.fl-aside.fl-has-cards .fl-hint { display: none; }
+.fl-aside.fl-previewing .fl-hint { visibility: hidden; }
+
+/* cards */
+.fl-card {
+  background: var(--fl-card); border: 1px solid var(--fl-line); border-left: 3px solid var(--fl-c, var(--fl-accent));
+  border-radius: 5px; padding: .42rem .6rem .5rem .55rem; margin: 0 0 .7rem;
+  font-size: 14.5px; line-height: 1.38; box-shadow: 0 1px 2px rgba(0, 0, 0, .05); text-align: left;
+}
+.fl-card .katex { font-size: 1.04em; }
+.fl-preview { position: fixed; z-index: 50; top: 0; left: 0; max-height: calc(100vh - 16px); overflow: auto;
+  border-radius: 5px; box-shadow: 0 10px 30px rgba(0, 0, 0, .17), 0 1px 3px rgba(0, 0, 0, .08); }
+.fl-preview .fl-card { margin: 0; box-shadow: none; }
+.fl-preview[hidden] { display: none; }
+.fl-bar { display: flex; align-items: center; gap: .5rem; font: 11.5px/1.3 var(--fl-ui); color: var(--fl-faint); margin: 0 0 .25rem; }
+.fl-bar .fl-tip { flex: 1; min-width: 0; }
+.fl-bar a { color: var(--fl-link); text-decoration: none; }
+.fl-bar a:hover { text-decoration: underline; }
+.fl-close { border: 0; background: none; cursor: pointer; color: var(--fl-faint); font: 17px/1 var(--fl-ui); padding: 0 .1rem; }
+.fl-close:hover { color: var(--fl-text); }
+.fl-preview .fl-close, .fl-aside .fl-pinhint { display: none; }
+
+/* the dependency tree */
+.fl-row { display: flex; align-items: baseline; gap: .42rem; padding: .1rem .2rem .1rem 0; border-radius: 4px; cursor: pointer; }
+.fl-row:hover, .fl-row.fl-hl { background: rgba(0, 0, 0, .05); }
+.fl-caret { flex: none; width: .8em; color: var(--fl-faint); font-size: .72em; text-align: center; }
+.fl-sym { flex: none; }
+.fl-mean { flex: 1; min-width: 0; color: var(--fl-muted); }
+.fl-node:not(.fl-open) > .fl-row > .fl-mean { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fl-body { display: none; padding: 0 0 .12rem 1.2rem; }
+.fl-open > .fl-body { display: block; }
+.fl-def { overflow-x: auto; overflow-y: hidden; padding: .18rem 0 .2rem; }
+.fl-note { color: var(--fl-muted); font-size: .94em; margin: .05rem 0 .2rem; }
+.fl-src { margin: .05rem 0 .2rem; }
+.fl-kids { margin: .05rem 0 0 -.55rem; padding-left: .5rem; border-left: 1px solid var(--fl-line); }
+.fl-ref > .fl-row > .fl-mean { font-style: italic; }
+.fl-extras { border-left-style: dashed; margin-bottom: .15rem; }
+.fl-badge { display: inline-block; flex: none; font: 600 9.5px/1 var(--fl-ui); letter-spacing: .05em; text-transform: uppercase;
+  padding: 2px 4px 1.5px; border-radius: 3px; background: #e5eee1; color: #2f5d2a; vertical-align: .14em; }
+.fl-badge-index { background: #eceaf4; color: #4a4675; }
+.fl-root > .fl-row { cursor: default; }
+.fl-root > .fl-row:hover { background: none; }
+.fl-root > .fl-row > .fl-mean { color: var(--fl-text); }
+.fl-root > .fl-body { padding-left: 0; }
+.fl-root > .fl-body > .fl-kids { margin-left: .15rem; }
+.fl-uses { font: 11.5px/1.55 var(--fl-ui); color: var(--fl-faint); margin-top: .4rem; border-top: 1px solid var(--fl-line); padding-top: .28rem; }
+.fl-uses a { color: var(--fl-link); text-decoration: none; margin-left: .4em; }
+.fl-uses a:hover { text-decoration: underline; }
+
+/* the glossary a notation block renders into */
+.fl-doc table.fl-glossary { width: 100%; font-size: .92em; }
+.fl-glossary td { vertical-align: top; padding-top: .28em; padding-bottom: .28em; }
+.fl-glossary .fl-gl-sym { white-space: nowrap; }
+.fl-glossary .fl-gl-group td { font-weight: bold; padding-top: .9em; border-bottom: .5px solid var(--fl-line); }
+.fl-gl-note { color: var(--fl-muted); }
+.fl-glossary tr:target { animation: fl-flash 1.8s ease-out; }
+
+/* narrow windows: the margin becomes a drawer on the right */
+@media (max-width: 1260px) {
+  .fl-page { grid-template-columns: minmax(0, var(--fl-main)); }
+  .fl-aside {
+    position: fixed; right: 0; top: 0; width: min(var(--fl-side), 92vw); z-index: 40;
+    background: rgba(255, 255, 255, .97); box-shadow: -6px 0 24px rgba(0, 0, 0, .12); padding: 1rem .8rem;
+    transform: translateX(105%); transition: transform .16s ease-out;
+  }
+  .fl-aside.fl-has-cards { transform: none; }
+}
+@media print {
+  .fl-aside, .fl-preview { display: none !important; }
+  .fl-page { display: block; padding: 0; }
+  .fl-doc { padding: 0; }
+  body { font-size: 10.5pt; }
+}
