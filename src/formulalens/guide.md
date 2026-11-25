@@ -105,5 +105,7 @@ Fix every error and warning. The usual ones:
 - `'max' in math is read as italic letters`: write `\max`.
 - `KaTeX: ...`: a LaTeX error in the formula on that line.
 - `declared twice`: two entries with the same symbol; see rule 5.
+- `'$ x$' is not read as math`: a space just inside a `$`, or a digit right outside one
+  (`4$\times$`), leaves the dollars as text. Write `$x$`, and `$4\times$` or `4 $\times$`.
 
 `formulalens check -v` also lists the chains that end without a `data:` line.

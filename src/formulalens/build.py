@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.common.utils import isWhiteSpace
 from mdit_py_plugins.attrs import attrs_plugin
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
@@ -30,6 +31,9 @@ _LOOSE_MATH = re.compile(
     r"(?<![\w\\])[A-Za-z]{1,4}[_^](?:\{[^{}\s]*\}|[A-Za-z0-9+\-])(?![\w{])"
     r"|\\(?:frac|sum|prod|hat|bar|tilde|sqrt|alpha|beta|gamma|delta|epsilon|varepsilon|theta|kappa"
     r"|lambda|mu|sigma|rho|tau|pi|phi|omega|le|ge|cdot|times|mathrm|mathbb)\b")
+# a $...$ pair left in text, and contents that look like math rather than prices
+_STRAY_MATH = re.compile(r"(?<!\$)\$(?!\$)([^$\n]{1,80}?)\$(?!\$)")
+_MATHY = re.compile(r"\\[A-Za-z]|[_^]|^\s*[A-Za-z]{1,4}\s*$")
 
 
 @dataclass
@@ -67,6 +71,64 @@ def _dashes(state):
         for c in tok.children:
             if c.type == "text" and "--" in c.content:
                 c.content = c.content.replace("---", "—").replace("--", "–")
+
+
+def _escaped(src: str, pos: int) -> bool:
+    """True if the character at pos follows an odd number of backslashes."""
+    n = 0
+    while pos - n > 0 and src[pos - n - 1] == "\\":
+        n += 1
+    return n % 2 == 1
+
+
+def _math_inline_dollar(allow_space: bool, allow_digits: bool, allow_double: bool):
+    """The inline rule of mdit-py-plugins' dollarmath (0.7.0), with its look-behinds kept inside
+    the source. The plugin reads src[pos - 1] for a $ at position 0 of the inline source, which
+    Python takes as the last character. A table cell, list item or heading that starts with
+    $x$ and ends in a digit (or a backslash) therefore kept its math as text."""
+
+    def rule(state, silent):
+        src, start = state.src, state.pos
+        if src[start] != "$":
+            return False
+        if not allow_space and (start + 1 >= len(src) or isWhiteSpace(ord(src[start + 1]))):
+            return False
+        if not allow_digits and start > 0 and src[start - 1].isdigit():
+            return False
+        if _escaped(src, start) or start + 1 >= len(src):
+            return False
+        is_double = allow_double and src[start + 1] == "$"
+        pos = start + 1 + is_double
+        while True:
+            end = src.find("$", pos)
+            if end < 0:
+                return False
+            if _escaped(src, end):
+                pos = end + 1
+                continue
+            if is_double:
+                if end + 1 >= len(src):
+                    return False
+                if src[end + 1] != "$":
+                    pos = end + 1
+                    continue
+                end += 1
+            break
+        if not allow_space and isWhiteSpace(ord(src[end - 1])):
+            return False
+        if not allow_digits and end + 1 < len(src) and src[end + 1].isdigit():
+            return False
+        text = src[start + 2:end - 1] if is_double else src[start + 1:end]
+        if not text:
+            return False
+        if not silent:
+            token = state.push("math_inline_double" if is_double else "math_inline", "math", 0)
+            token.content = text
+            token.markup = "$$" if is_double else "$"
+        state.pos = end + 1
+        return True
+
+    return rule
 
 
 class Builder:
@@ -120,6 +182,8 @@ class Builder:
                    double_inline=True)
               .use(footnote_plugin)
               .use(attrs_plugin))
+        md.inline.ruler.at("math_inline", _math_inline_dollar(allow_space=False, allow_digits=False,
+                                                              allow_double=True))
         md.core.ruler.push("fl_dashes", _dashes)
         self._default_fence = md.renderer.rules["fence"]
         for name, fn in [("math_inline", self._r_math_inline), ("math_inline_double", self._r_math_double),
@@ -380,11 +444,24 @@ class Builder:
             self.diags.append(Diag("warning", line, "%s: '%s' looks like math outside $...$; it prints "
                                    "as typed and is not linked" % (where, m.group())))
 
+    def _stray_math(self, tok, text, line):
+        """'$ x$' or '2$\\times$' stays text under the dollar rules (no space just inside a $, no
+        digit right outside one) and prints with its dollars. Skipped where the source escapes a
+        dollar, since '\\$x\\$' is meant to print as typed."""
+        if "\\$" in tok.content:
+            return
+        for m in _STRAY_MATH.finditer(text):
+            if _MATHY.search(m.group(1)):
+                self.diags.append(Diag("warning", line, "text: '%s' is not read as math: a space just inside "
+                                       "a $, or a digit right outside one, keeps it as text, and it prints "
+                                       "with its dollars" % m.group()))
+
     def _lint_text(self, tokens):
         for tok in tokens:
             if tok.type == "inline":
                 text = " ".join(c.content for c in tok.children or [] if c.type == "text")
                 if text:
+                    self._stray_math(tok, text, tok.meta.get("line", 0))
                     self._loose_math(text, tok.meta.get("line", 0), "text")
 
     def _lint(self):

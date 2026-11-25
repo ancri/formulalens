@@ -154,6 +154,33 @@ def test_index_only_symbols_and_loose_math_are_flagged():
     assert not any("'T' only appears" in m for m in msgs)
 
 
+def test_math_opening_an_inline_source_that_ends_in_a_digit():
+    # mdit-py-plugins read src[-1], the last character, as the one before a $ at position 0:
+    # these cells (one ends in a backslash), the list item and the heading kept their math as text
+    text = DOC.replace("## 2. Use", "| row | n |\n|:--|--:|\n| $g$ rows 2008 | 1 |\n| $g$ 1 | 2 |\n"
+                       "| $g$ and $c$ 3 | 3 |\n| $g$, ends in a backslash \\\\ | 4 |\n\n"
+                       "- $T$ in 2008\n\n## $c$ in 2009\n\n## 2. Use")
+    res = build(text)
+    assert not [d for d in res.diags if d.level in ("error", "warning")], res.diags
+    body = res.html.split("<h2", 1)[1].split('<script type="application/json"', 1)[0]
+    for cell in ("$g$", "$c$", "$T$"):
+        assert cell not in body, cell
+    assert len(re.findall(r'<td style="text-align:left"><span class="fl-math"', body)) == 4
+    assert re.search(r'<li><span class="fl-math"', body)
+
+
+def test_dollar_rules_still_keep_prices_and_spaced_dollars_as_text():
+    text = DOC.replace("## 2. Use", "It costs $5 and $6, or \\$x\\$ written out.\n\n"
+                       "A 4$\\times$ rise, and $ g$ with a space.\n\n## 2. Use")
+    res = build(text)
+    body = res.html.split("<h2", 1)[1]
+    assert "costs $5 and $6" in body and "$x$ written out" in body
+    msgs = [d.msg for d in res.diags if d.level == "warning"]
+    assert any("'$\\times$' is not read as math" in m for m in msgs), msgs
+    assert any("'$ g$' is not read as math" in m for m in msgs), msgs
+    assert not any("$5" in m or "$x$" in m for m in msgs), msgs
+
+
 def test_footnotes_stay_out_of_symbol_fields():
     # markdown-it appends the footnote list to every render that sees it
     text = DOC.replace("## 2. Use", "A note.[^1]\n\n[^1]: The footnote.\n\n## 2. Use")
