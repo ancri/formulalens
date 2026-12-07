@@ -18,6 +18,30 @@ wants to know what it is without scrolling back to section 1 and losing their pl
 - The output is a single file with KaTeX, its fonts and the images embedded (about 0.7 MB
   plus images). It works offline and can be mailed.
 
+## Examples
+
+Ten well-known papers restated with formulalens (hosted at [andreicristea.com/tools/formulalens](https://andreicristea.com/tools/formulalens/)) — hover any symbol to see what it stands for:
+
+- [Denoising Diffusion Probabilistic Models](https://andreicristea.com/tools/formulalens/ddpm/) (Ho, Jain and Abbeel, 2020)
+- [Attention Is All You Need](https://andreicristea.com/tools/formulalens/attention-is-all-you-need/) (Vaswani et al., 2017)
+- [Adam: A Method for Stochastic Optimization](https://andreicristea.com/tools/formulalens/adam/) (Kingma and Ba, 2014)
+- [Auto-Encoding Variational Bayes](https://andreicristea.com/tools/formulalens/vae/) (Kingma and Welling, 2013)
+- [Learning representations by back-propagating errors](https://andreicristea.com/tools/formulalens/backpropagation/) (Rumelhart, Hinton and Williams, 1986)
+- [The Pricing of Options and Corporate Liabilities](https://andreicristea.com/tools/formulalens/black-scholes/) (Black and Scholes, 1973)
+- [A New Approach to Linear Filtering and Prediction Problems](https://andreicristea.com/tools/formulalens/kalman-filter/) (Kalman, 1960)
+- [A New Interpretation of Information Rate](https://andreicristea.com/tools/formulalens/kelly-criterion/) (Kelly, 1956)
+- [A Mathematical Theory of Communication](https://andreicristea.com/tools/formulalens/shannon-communication/) (Shannon, 1948)
+- [On the Electrodynamics of Moving Bodies](https://andreicristea.com/tools/formulalens/einstein-special-relativity/) (Einstein, 1905)
+
+This repository also includes two local examples, each built with `formulalens build examples/NAME.md` into `examples/NAME.html`:
+
+- `minimal.md`: a cup of tea cooling, from made-up readings to the minute it can be drunk.
+  The smallest complete document.
+- `avellaneda_lee.md`: the statistical arbitrage model of Avellaneda and Lee, restated with
+  credit to the paper (see [Credits](#credits)). It has formulas only, no data.
+
+![The Avellaneda–Lee example, with the card of the s-score open](docs/screenshot.png)
+
 ## Install
 
 ```sh
@@ -35,15 +59,6 @@ formulalens guide                 # the authoring guide; give it to your LLM
 formulalens check note.md         # problems, with line numbers; exits 1 on errors
 formulalens build note.md         # writes note.html (-o elsewhere, --cdn for a small file)
 ```
-
-Two examples, each built with `formulalens build examples/NAME.md` into `examples/NAME.html`:
-
-- `minimal.md`: a cup of tea cooling, from made-up readings to the minute it can be drunk.
-  The smallest complete document.
-- `avellaneda_lee.md`: the statistical arbitrage model of Avellaneda and Lee, restated with
-  credit to the paper (see [Credits](#credits)). It has formulas only, no data.
-
-![The Avellaneda–Lee example, with the card of the s-score open](docs/screenshot.png)
 
 ## The format
 
